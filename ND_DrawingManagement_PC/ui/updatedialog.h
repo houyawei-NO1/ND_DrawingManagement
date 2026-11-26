@@ -5,6 +5,7 @@
 #include "server/updatemanager.h"
 
 class QLabel;
+class QScrollArea;
 class QProgressBar;
 class QPushButton;
 class QMouseEvent;
@@ -33,6 +34,8 @@ private:
     QString m_downloadPath;
     QWidget *m_card = nullptr;
     QLabel *m_lblDetail = nullptr;
+    QLabel *m_lblChangeLog = nullptr;
+    QScrollArea *m_logArea = nullptr;
     QLabel *m_lblStatus = nullptr;
     QProgressBar *m_bar = nullptr;
     QPushButton *m_btnDownload = nullptr;

@@ -12,6 +12,7 @@
 class QHttpServer;
 class QTcpServer;
 class QHttpServerRequest;
+class QJsonObject;
 
 // 局域网只读网页服务：基于官方 Qt HTTP Server
 // 路由：
@@ -97,6 +98,11 @@ private:
     void recordClient(const QString &ip, const QString &account, const QString &action) const;
     // 记录网页端（浏览器）来访 IP，只在明确的网页 GET 路由里调用
     void recordWebClient(const QString &ip) const;
+    // 记录手机同步：手机局域网 IP + 接口，写入每日用户日志
+    void recordMobileSync(const QHttpServerRequest &req, const QString &api) const;
+    // 连接类每日日志（同一类每天一条，详情为 JSON 字段数组）
+    void logDailyOp(const QString &action, const QString &name, const QString &oper,
+                    const QJsonObject &fields) const;
     QString accountFromToken(const QString &token) const;  // token → 账号（无效返回空）
 
     // 客户端接口：登录 token / 只读查询 / 带鉴权的写操作
@@ -119,6 +125,8 @@ private:
     QString m_uploadArch;
     QString m_uploadVersion;
     QString m_uploadStamp;
+    QString m_uploadChangeLog;
+    QString m_uploadWebChangeLog;
     qint64 m_uploadOffset = 0;
     qint64 m_uploadSize = 0;
 

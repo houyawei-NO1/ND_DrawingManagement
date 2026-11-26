@@ -16,12 +16,14 @@ enum class PackageArch { Unknown, X86, X64 };
 struct UpdateInfo
 {
     bool available = false;      // 服务器上是否有可用安装包
-    QString version;             // 版本号（构建日期 yyyy-MM-dd）；Device 为 yyyyMMdd-bXX-x86/x64
+    QString version;             // 版本号（构建日期 yyyy-MM-dd）；Device 为 yyyyMMdd-x86（兼容历史 yyyyMMdd-bXX-x86）
     QString buildStamp;          // 精确构建戳 yyyyMMddHHmmss，用来区分同一天多次编译
     QString arch;                // x86 / x64，PC 与 APK 为空
     QString fileName;
     qint64 size = 0;
     QString uploadedAt;
+    QString changeLog;           // 该版本更新日志（上传时写入，留空沿用上一版本）
+    QString webChangeLog;        // PC 安装包附带的网页端更新日志（与 PC 共用安装包）
 };
 
 // 版本管理与安装包分发。
@@ -62,14 +64,18 @@ public:
     static bool writeLocalMeta(const QString &fileName, const QString &version,
                                const QString &stamp, qint64 size, QString *err = nullptr,
                                PackageKind kind = PackageKind::Pc,
-                               PackageArch arch = PackageArch::Unknown);
+                               PackageArch arch = PackageArch::Unknown,
+                               const QString &changeLog = QString(),
+                               const QString &webChangeLog = QString());
     // 服务器本机：把选中的安装包复制进来，清理同类型旧包并写元数据
     static bool installLocalPackage(const QString &srcPath, const QString &version,
                                     const QString &stamp, QString *err,
                                     const std::function<void(int)> &progress = {},
                                     PackageKind kind = PackageKind::Pc,
-                                    PackageArch arch = PackageArch::Unknown);
-    // 上传时用的版本号/构建戳：PC 用本机版本，Device 从 yyyyMMdd-bXX-x86/x64 文件名解析
+                                    PackageArch arch = PackageArch::Unknown,
+                                    const QString &changeLog = QString(),
+                                    const QString &webChangeLog = QString());
+    // 上传时用的版本号/构建戳：PC 用本机版本，Device 从 yyyyMMdd-x86 文件名解析（兼容历史 -bXX）
     static QString packageVersion(const QString &srcPath, PackageKind kind,
                                   PackageArch arch = PackageArch::Unknown);
     static QString packageStamp(const QString &srcPath, PackageKind kind);
@@ -82,7 +88,9 @@ public:
     bool uploadPackage(const QString &srcPath, QString *err,
                        const std::function<void(int)> &progress = {},
                        PackageKind kind = PackageKind::Pc,
-                       PackageArch arch = PackageArch::Unknown) const;
+                       PackageArch arch = PackageArch::Unknown,
+                       const QString &changeLog = QString(),
+                       const QString &webChangeLog = QString()) const;
     // 下载安装包到 destPath（服务器本机复制；客户端流式 HTTP 下载）
     bool downloadPackage(const QString &destPath, QString *err,
                          const std::function<void(int, qint64, qint64)> &progress = {},

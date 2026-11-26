@@ -264,14 +264,17 @@ LanHttpServer::LanHttpServer(QObject *parent) : QObject(parent)
     });
 
     // ===== 同步接口（手机端离线同步拉取） =====
-    m_http->route(QStringLiteral("/api/sync/schema"), [this] {
+    m_http->route(QStringLiteral("/api/sync/schema"), [this](const QHttpServerRequest &req) {
+        recordMobileSync(req, QStringLiteral("schema"));
         return QHttpServerResponse("application/json; charset=utf-8", apiSyncSchema());
     });
-    m_http->route(QStringLiteral("/api/sync/meta"), [this] {
+    m_http->route(QStringLiteral("/api/sync/meta"), [this](const QHttpServerRequest &req) {
+        recordMobileSync(req, QStringLiteral("meta"));
         return QHttpServerResponse("application/json; charset=utf-8", apiSyncMeta());
     });
     m_http->route(QStringLiteral("/api/sync/products"), [this](const QHttpServerRequest &req) {
         const QDateTime since = parseSince(req.query().queryItemValue(QStringLiteral("since")));
+        recordMobileSync(req, QStringLiteral("products"));
         recordActivity(req.remoteAddress().toString(), QStringLiteral("拉取产品列表"));
         appendLog(QStringLiteral("手机(IP=%1) 拉取产品列表（since=%2）")
                   .arg(req.remoteAddress().toString(),
@@ -280,6 +283,7 @@ LanHttpServer::LanHttpServer(QObject *parent) : QObject(parent)
     });
     m_http->route(QStringLiteral("/api/sync/drawings"), [this](const QHttpServerRequest &req) {
         const QDateTime since = parseSince(req.query().queryItemValue(QStringLiteral("since")));
+        recordMobileSync(req, QStringLiteral("drawings"));
         recordActivity(req.remoteAddress().toString(), QStringLiteral("拉取图纸清单"));
         appendLog(QStringLiteral("手机(IP=%1) 拉取图纸清单（since=%2）")
                   .arg(req.remoteAddress().toString(),
@@ -289,17 +293,20 @@ LanHttpServer::LanHttpServer(QObject *parent) : QObject(parent)
     // 手机端库存页：每日结存数量日志（离线算今日/周/月/年用量与趋势图）
     m_http->route(QStringLiteral("/api/sync/qty_logs"), [this](const QHttpServerRequest &req) {
         const QDateTime since = parseSince(req.query().queryItemValue(QStringLiteral("since")));
+        recordMobileSync(req, QStringLiteral("qty_logs"));
         recordActivity(req.remoteAddress().toString(), QStringLiteral("拉取每日数量"));
         appendLog(QStringLiteral("手机(IP=%1) 拉取每日数量日志（since=%2）")
                   .arg(req.remoteAddress().toString(),
                        since.isValid() ? since.toString(Qt::ISODate) : QStringLiteral("全量")));
         return QHttpServerResponse("application/json; charset=utf-8", apiSyncQtyLogs(since));
     });
-    m_http->route(QStringLiteral("/api/sync/categories"), [this] {
+    m_http->route(QStringLiteral("/api/sync/categories"), [this](const QHttpServerRequest &req) {
+        recordMobileSync(req, QStringLiteral("categories"));
         return QHttpServerResponse("application/json; charset=utf-8", apiSyncCategories());
     });
     // 手机端特有字段定义：中文标签 + 显示顺序 + 所属分类，避免把 hw_version 等英文 key 直接显示出来
-    m_http->route(QStringLiteral("/api/sync/fields"), [this] {
+    m_http->route(QStringLiteral("/api/sync/fields"), [this](const QHttpServerRequest &req) {
+        recordMobileSync(req, QStringLiteral("fields"));
         return QHttpServerResponse("application/json; charset=utf-8", apiSyncFields());
     });
     // 手机端同步握手：上报设备名，标记设备上线（设置页「离线同步」据此显示）
@@ -311,12 +318,18 @@ LanHttpServer::LanHttpServer(QObject *parent) : QObject(parent)
             recordDevice(dev);
         appendLog(QStringLiteral("手机连接：%1（IP=%2）")
                   .arg(dev.isEmpty() ? QStringLiteral("未知设备") : dev, ip));
+        QJsonObject fields;
+        fields[QStringLiteral("设备")] = dev.isEmpty() ? QStringLiteral("未知设备") : dev;
+        fields[QStringLiteral("IP")] = ip;
+        logDailyOp(QStringLiteral("手机端登录"), QStringLiteral("手机端"),
+                   QStringLiteral("系统"), fields);
         QJsonObject o;
         o["ok"] = true;
         return QHttpServerResponse("application/json; charset=utf-8",
                                    QJsonDocument(o).toJson(QJsonDocument::Compact));
     });
     m_http->route(QStringLiteral("/api/sync/file"), [this](const QHttpServerRequest &req) {
+        recordMobileSync(req, QStringLiteral("file"));
         return syncFile(req.query().queryItemValue(QStringLiteral("path")), req);
     });
 
@@ -538,6 +551,29 @@ QHttpServerResponse LanHttpServer::handleData(const QHttpServerRequest &req)
             QDate::fromString(b.value(QStringLiteral("date")).toString(), Qt::ISODate));
         return jsonOk(extra);
     }
+    // 批量数量导入：列出历史有数量、但本次日期未录入且不在截图结果里的产品
+    if (action == QLatin1String("list_missing_qty_products")) {
+        QList<int> present;
+        for (const QJsonValue &v : b.value(QStringLiteral("present_ids")).toArray())
+            present.append(v.toInt());
+        QJsonArray arr;
+        const QList<Product> list = db.qtyProductsMissingForDate(
+            QDate::fromString(b.value(QStringLiteral("date")).toString(), Qt::ISODate), present);
+        for (const Product &p : list) {
+            QJsonObject o;
+            o[QStringLiteral("id")] = p.id;
+            o[QStringLiteral("category")] = p.category;
+            o[QStringLiteral("material_code")] = p.materialCode;
+            o[QStringLiteral("name")] = p.name;
+            o[QStringLiteral("model")] = p.model;
+            o[QStringLiteral("qty")] = p.qty;
+            o[QStringLiteral("min_qty")] = p.minQty;
+            o[QStringLiteral("max_qty")] = p.maxQty;
+            arr.append(o);
+        }
+        extra[QStringLiteral("items")] = arr;
+        return jsonOk(extra);
+    }
     // 客户端「数量管理」的每日录入列表是只读查询，走 /api/data（readAction）。
     // 之前只挂在 /api/write 下，客户端会被回「未知的查询操作」而显示空表。
     if (action == QLatin1String("list_qty_logs")) {
@@ -627,6 +663,8 @@ QHttpServerResponse LanHttpServer::handleData(const QHttpServerRequest &req)
         QJsonArray arr;
         if (what == QLatin1String("batches")) {
             for (const CutBatch &x : db.cutBatches()) arr.append(x.toJson());
+        } else if (what == QLatin1String("plans")) {
+            for (const CutPlan &x : db.cutPlans()) arr.append(x.toJson());
         } else if (what == QLatin1String("items")) {
             for (const CutItem &x : db.cutItems(b.value(QStringLiteral("batchId")).toInt()))
                 arr.append(x.toJson());
@@ -637,7 +675,8 @@ QHttpServerResponse LanHttpServer::handleData(const QHttpServerRequest &req)
         } else if (what == QLatin1String("tasks")) {
             for (const CutTask &x : db.cutTasks(b.value(QStringLiteral("batchId")).toInt(),
                                                b.value(QStringLiteral("machineId")).toInt(),
-                                               b.value(QStringLiteral("status")).toString()))
+                                               b.value(QStringLiteral("status")).toString(),
+                                               nullptr, b.value(QStringLiteral("planId")).toInt()))
                 arr.append(x.toJson());
         } else if (what == QLatin1String("preview_dispatch")) {
             QList<CutTask> preview;
@@ -646,6 +685,29 @@ QHttpServerResponse LanHttpServer::handleData(const QHttpServerRequest &req)
             if (!db.cutAutoDispatchPreview(b.value(QStringLiteral("batchId")).toInt(),
                                            &preview, &fixed, &balanced, &previewErr))
                 return jsonErr(previewErr.isEmpty() ? QStringLiteral("智能分配预览失败") : previewErr);
+            for (const CutTask &x : preview) arr.append(x.toJson());
+            extra[QStringLiteral("fixedCount")] = fixed;
+            extra[QStringLiteral("balancedCount")] = balanced;
+        } else if (what == QLatin1String("plan_preview_dispatch")) {
+            QList<CutTask> preview;
+            int fixed = 0, balanced = 0;
+            QString previewErr;
+            // 客户端在「智能分配」弹窗里勾选的机台；为空表示不限制
+            QList<int> allowed;
+            for (const QJsonValue &v : b.value(QStringLiteral("machineIds")).toArray())
+                allowed.append(v.toInt());
+            // 本次参与匹配的派单规则字段；空数组表示全部规则字段都不参与。
+            // 老客户端不带该参数时仍按全部字段处理。
+            QStringList enabledFields;
+            if (b.contains(QStringLiteral("ruleFields"))) {
+                for (const QJsonValue &v : b.value(QStringLiteral("ruleFields")).toArray())
+                    enabledFields.append(v.toString());
+            } else {
+                enabledFields = CutRule::allFields();
+            }
+            if (!db.cutPlanDispatchPreview(&preview, &fixed, &balanced, &previewErr,
+                                           allowed, enabledFields))
+                return jsonErr(previewErr.isEmpty() ? QStringLiteral("多计划分配预览失败") : previewErr);
             for (const CutTask &x : preview) arr.append(x.toJson());
             extra[QStringLiteral("fixedCount")] = fixed;
             extra[QStringLiteral("balancedCount")] = balanced;
@@ -684,6 +746,15 @@ QHttpServerResponse LanHttpServer::handleData(const QHttpServerRequest &req)
             arr.append(o);
         }
         extra[QStringLiteral("items")] = arr;
+        return jsonOk(extra);
+    }
+    if (action == QLatin1String("tech_query")) {
+        QString err;
+        const QJsonArray items = db.techQuery(b.value(QStringLiteral("kind")).toString(),
+                                              b.value(QStringLiteral("args")).toObject(), &err);
+        if (!err.isEmpty())
+            return jsonErr(err);
+        extra[QStringLiteral("items")] = items;
         return jsonOk(extra);
     }
     return jsonErr(QStringLiteral("未知的查询操作：%1").arg(action));
@@ -733,6 +804,12 @@ QHttpServerResponse LanHttpServer::handleWrite(const QHttpServerRequest &req)
             return jsonErr(err.isEmpty() ? QStringLiteral("物料编码更新失败") : err);
         return jsonOk();
     }
+    if (action == QLatin1String("set_batch_qty_date")) {
+        if (!db.setBatchQtyDate(
+                QDate::fromString(b.value(QStringLiteral("date")).toString(), Qt::ISODate), &err))
+            return jsonErr(err.isEmpty() ? QStringLiteral("记录批量导入日期失败") : err);
+        return jsonOk();
+    }
     if (action == QLatin1String("update_quantities")) {
         // 旧客户端不带 log_op，默认仍记日志；批量导入传 false，避免同一型号出现两条日志
         const bool logOp = b.value(QStringLiteral("log_op")).toBool(true);
@@ -747,8 +824,16 @@ QHttpServerResponse LanHttpServer::handleWrite(const QHttpServerRequest &req)
         if (!db.addQtyLog(b.value(QStringLiteral("id")).toInt(-1),
                           b.value(QStringLiteral("qty")).toInt(),
                           QDate::fromString(b.value(QStringLiteral("date")).toString(), Qt::ISODate),
-                          &err))
+                          &err, b.value(QStringLiteral("log_op")).toBool(true)))
             return jsonErr(err.isEmpty() ? QStringLiteral("数量记录失败") : err);
+        return jsonOk();
+    }
+    if (action == QLatin1String("add_batch_qty_log")) {
+        if (!db.addBatchQtyOpLog(
+                QDate::fromString(b.value(QStringLiteral("date")).toString(), Qt::ISODate),
+                b.value(QStringLiteral("qty_count")).toInt(),
+                b.value(QStringLiteral("zero_count")).toInt(), &err))
+            return jsonErr(err.isEmpty() ? QStringLiteral("批量数量日志失败") : err);
         return jsonOk();
     }
     // 兼容旧版客户端：新版客户端已从只读 /api/data 取列表，此处保留以免旧包读不到数据
@@ -875,6 +960,13 @@ QHttpServerResponse LanHttpServer::handleWrite(const QHttpServerRequest &req)
     // 线束下线：客户端写操作，validToken 已在 handleWrite 入口统一校验
     if (action == QLatin1String("cut_write")) {
         const QString op = b.value(QStringLiteral("op")).toString();
+        // 设备端自动化日志：逐条追加到服务器「工作路径/数据库/设备日志.txt」，
+        // 不写 op_log 表，防止 QT 用户日志页加载大量设备记录卡顿/崩溃。
+        if (op == QLatin1String("device_log")) {
+            const QString line = b.value(QStringLiteral("line")).toString().trimmed();
+            if (!line.isEmpty()) db.appendDeviceLog(line);
+            return jsonOk();
+        }
         if (op == QLatin1String("import_batch")) {
             CutBatch batch = CutBatch::fromJson(b);
             batch.creator = b.value(QStringLiteral("creator")).toString();
@@ -889,6 +981,40 @@ QHttpServerResponse LanHttpServer::handleWrite(const QHttpServerRequest &req)
         if (op == QLatin1String("delete_batch")) {
             if (!db.cutDeleteBatch(b.value(QStringLiteral("batchId")).toInt(), &err))
                 return jsonErr(err.isEmpty() ? QStringLiteral("删除批次失败") : err);
+            return jsonOk();
+        }
+        if (op == QLatin1String("create_plan")) {
+            const int id = db.cutCreatePlan(b.value(QStringLiteral("harnessId")).toInt(),
+                b.value(QStringLiteral("planDate")).toString(),
+                b.value(QStringLiteral("creator")).toString(), &err,
+                b.value(QStringLiteral("quantity")).toInt(1));
+            if (id < 0) return jsonErr(err.isEmpty() ? QStringLiteral("创建计划失败") : err);
+            QJsonObject res; res[QStringLiteral("id")] = id;
+            return jsonOk(res);
+        }
+        if (op == QLatin1String("delete_plan")) {
+            if (!db.cutDeletePlan(b.value(QStringLiteral("planId")).toInt(), &err))
+                return jsonErr(err.isEmpty() ? QStringLiteral("删除计划失败") : err);
+            return jsonOk();
+        }
+        if (op == QLatin1String("set_plan_dispatching")) {
+            if (!db.cutSetPlanDispatching(b.value(QStringLiteral("planId")).toInt(),
+                                          b.value(QStringLiteral("on")).toBool(), &err))
+                return jsonErr(err.isEmpty() ? QStringLiteral("设置派工状态失败") : err);
+            return jsonOk();
+        }
+        if (op == QLatin1String("set_plan_quantity")) {
+            if (!db.cutSetPlanQuantity(b.value(QStringLiteral("planId")).toInt(),
+                                       b.value(QStringLiteral("quantity")).toInt(), &err))
+                return jsonErr(err.isEmpty() ? QStringLiteral("设置计划数量失败") : err);
+            return jsonOk();
+        }
+        if (op == QLatin1String("commit_plan_dispatch")) {
+            QList<CutAssign> assigns;
+            for (const QJsonValue &v : b.value(QStringLiteral("assigns")).toArray())
+                assigns.append(CutAssign::fromJson(v.toObject()));
+            if (!db.cutCommitPlanDispatch(assigns, &err))
+                return jsonErr(err.isEmpty() ? QStringLiteral("多计划派工失败") : err);
             return jsonOk();
         }
         if (op == QLatin1String("save_machine")) {
@@ -946,6 +1072,11 @@ QHttpServerResponse LanHttpServer::handleWrite(const QHttpServerRequest &req)
                 return jsonErr(err.isEmpty() ? QStringLiteral("任务改派失败") : err);
             return jsonOk();
         }
+        if (op == QLatin1String("reopen_task")) {
+            if (!db.cutReopenTask(b.value(QStringLiteral("taskId")).toInt(), &err))
+                return jsonErr(err.isEmpty() ? QStringLiteral("任务回退失败") : err);
+            return jsonOk();
+        }
         if (op == QLatin1String("finish_task")) {
             if (!db.cutFinishTask(b.value(QStringLiteral("taskId")).toInt(),
                                   b.value(QStringLiteral("doneQty")).toInt(),
@@ -956,6 +1087,11 @@ QHttpServerResponse LanHttpServer::handleWrite(const QHttpServerRequest &req)
         if (op == QLatin1String("start_task")) {
             const int taskId = b.value(QStringLiteral("taskId")).toInt(-1);
             const int machineId = b.value(QStringLiteral("machineId")).toInt(-1);
+            // 设备端把主界面填写的操作员带上来，供「下线任务开始」日志以操作员身份落盘。
+            // 该日志已不写 op_log（避免 QT 用户日志页堆设备记录卡死），改由 cutStartTask
+            // 追加到「工作路径/数据库/设备日志.txt」，机器名取派工设备名（一号机/三号机）。
+            const QString oper = b.value(QStringLiteral("operator")).toString().trimmed();
+            OperatorScope deviceOpScope(db, oper.isEmpty() ? who : oper);
             if (!db.cutStartTask(taskId, machineId, &err))
                 return jsonErr(err.isEmpty() ? QStringLiteral("任务开始失败") : err);
             QJsonObject res;
@@ -1048,6 +1184,12 @@ QHttpServerResponse LanHttpServer::handleWrite(const QHttpServerRequest &req)
         if (!db.changeUserPassword(b.value(QStringLiteral("id")).toInt(-1),
                                    b.value(QStringLiteral("password")).toString(), &err))
             return jsonErr(err.isEmpty() ? QStringLiteral("密码修改失败") : err);
+        return jsonOk();
+    }
+    if (action == QLatin1String("tech_write")) {
+        if (!db.techWrite(b.value(QStringLiteral("kind")).toString(),
+                          b.value(QStringLiteral("args")).toObject(), &err))
+            return jsonErr(err.isEmpty() ? QStringLiteral("技术数据写入失败") : err);
         return jsonOk();
     }
     return jsonErr(QStringLiteral("未知的修改操作：%1").arg(action));
@@ -1278,6 +1420,8 @@ QHttpServerResponse LanHttpServer::handleUpdateInfo(const QHttpServerRequest &re
     o[QStringLiteral("file")] = info.fileName;
     o[QStringLiteral("size")] = info.size;
     o[QStringLiteral("uploaded_at")] = info.uploadedAt;
+    o[QStringLiteral("changelog")] = info.changeLog;
+    o[QStringLiteral("changelog_web")] = info.webChangeLog;
     return jsonOk(o);
 }
 
@@ -1286,8 +1430,10 @@ QHttpServerResponse LanHttpServer::handleUpdateUpload(const QHttpServerRequest &
     QJsonObject b;
     if (!parseBody(req, &b))
         return jsonErr(QStringLiteral("请求格式错误"));
-    if (!validToken(b.value(QStringLiteral("token")).toString()))
+    const QString token = b.value(QStringLiteral("token")).toString();
+    if (!validToken(token))
         return jsonErr(QStringLiteral("登录已失效，请重新登录后再上传安装包"));
+    const QString uploader = accountFromToken(token);
 
     // kind=android 走手机 APK，kind=device 走下线机 exe，其余（含旧客户端未带 kind）按 PC 安装包处理
     const QString kindTag = b.value(QStringLiteral("kind")).toString(QStringLiteral("pc"));
@@ -1300,6 +1446,9 @@ QHttpServerResponse LanHttpServer::handleUpdateUpload(const QHttpServerRequest &
         kind = PackageKind::Device;
         ext = QStringLiteral(".exe");
     }
+    const QString kindLabel = kind == PackageKind::Android ? QStringLiteral("手机安装包")
+                            : kind == PackageKind::Device  ? QStringLiteral("下线机安装包")
+                                                           : QStringLiteral("PC 安装包");
     const PackageArch arch = UpdateManager::archFromTag(b.value(QStringLiteral("arch")).toString());
     const QString archStr = UpdateManager::archTag(arch);
     if (kind == PackageKind::Device && arch == PackageArch::Unknown)
@@ -1312,7 +1461,7 @@ QHttpServerResponse LanHttpServer::handleUpdateUpload(const QHttpServerRequest &
     if (kind == PackageKind::Device
         && !UpdateManager::isDevicePackageName(name, arch)) {
         return jsonErr(QStringLiteral("下线机 %1 位安装包文件名须以 -%1.exe 结尾，"
-                                      "例如：下线机设备20261119-b33-%1.exe").arg(archStr));
+                                      "例如：下线机设备20261120-%1.exe").arg(archStr));
     }
     const qint64 size = static_cast<qint64>(b.value(QStringLiteral("size")).toDouble());
     const qint64 offset = static_cast<qint64>(b.value(QStringLiteral("offset")).toDouble());
@@ -1336,6 +1485,8 @@ QHttpServerResponse LanHttpServer::handleUpdateUpload(const QHttpServerRequest &
         m_uploadArch = archStr;
         m_uploadVersion = b.value(QStringLiteral("version")).toString();
         m_uploadStamp = b.value(QStringLiteral("build_stamp")).toString();
+        m_uploadChangeLog = b.value(QStringLiteral("changelog")).toString();
+        m_uploadWebChangeLog = b.value(QStringLiteral("changelog_web")).toString();
         m_uploadSize = size;
     } else if (offset != m_uploadOffset || name != m_uploadName
                || kindTag != m_uploadKind || archStr != m_uploadArch) {
@@ -1385,11 +1536,38 @@ QHttpServerResponse LanHttpServer::handleUpdateUpload(const QHttpServerRequest &
     }
     QString err;
     if (!UpdateManager::writeLocalMeta(m_uploadName, m_uploadVersion, m_uploadStamp,
-                                       m_uploadSize, &err, kind, arch)) {
+                                       m_uploadSize, &err, kind, arch,
+                                       m_uploadChangeLog, m_uploadWebChangeLog)) {
         m_uploadOffset = 0;
         return jsonErr(err.isEmpty() ? QStringLiteral("版本信息写入失败") : err);
     }
+    // 安装包上传属于写操作，写入用户日志；更新日志取最终落库值（留空时已自动沿用上次）
+    const UpdateInfo finalInfo = UpdateManager::readLocalMeta(kind, arch);
+    const QString finalLog = finalInfo.changeLog;
+    QJsonArray rows;
+    auto addRow = [&rows](const QString &field, const QString &after) {
+        QJsonObject r;
+        r[QStringLiteral("field")] = field;
+        r[QStringLiteral("before")] = QString();
+        r[QStringLiteral("after")] = after;
+        rows.append(r);
+    };
+    addRow(QStringLiteral("安装包类型"), kindLabel);
+    addRow(QStringLiteral("安装包"), m_uploadName);
+    addRow(QStringLiteral("版本"), m_uploadVersion);
+    if (!m_uploadStamp.isEmpty()) addRow(QStringLiteral("构建戳"), m_uploadStamp);
+    addRow(kind == PackageKind::Pc ? QStringLiteral("PC端更新日志") : QStringLiteral("更新日志"),
+           finalLog);
+    if (kind == PackageKind::Pc)
+        addRow(QStringLiteral("网页端更新日志"), finalInfo.webChangeLog);
+    const QString detail = QString::fromUtf8(QJsonDocument(rows).toJson(QJsonDocument::Compact));
+    const OperatorScope opScope(DatabaseManager::instance(),
+                                uploader.isEmpty() ? QStringLiteral("系统") : uploader);
+    DatabaseManager::instance().addOpLog(QStringLiteral("上传安装包"), kindLabel,
+                                         m_uploadName, detail);
     m_uploadOffset = 0;
+    m_uploadChangeLog.clear();
+    m_uploadWebChangeLog.clear();
     return jsonOk();
 }
 
@@ -1440,6 +1618,7 @@ QHttpServerResponse LanHttpServer::handleAndroidInfo() const
     o[QStringLiteral("file")] = info.fileName;
     o[QStringLiteral("size")] = info.size;
     o[QStringLiteral("uploaded_at")] = info.uploadedAt;
+    o[QStringLiteral("changelog")] = info.changeLog;
     return jsonOk(o);
 }
 
@@ -1471,6 +1650,7 @@ QHttpServerResponse LanHttpServer::handleDeviceInfo(const QHttpServerRequest &re
     o[QStringLiteral("file")] = info.fileName;
     o[QStringLiteral("size")] = info.size;
     o[QStringLiteral("uploaded_at")] = info.uploadedAt;
+    o[QStringLiteral("changelog")] = info.changeLog;
     return jsonOk(o);
 }
 
@@ -1519,17 +1699,63 @@ void LanHttpServer::recordDevice(const QString &device) const
     m_activity.deviceName = device;
 }
 
+void LanHttpServer::logDailyOp(const QString &action, const QString &name, const QString &oper,
+                               const QJsonObject &fields) const
+{
+    QJsonArray rows;
+    for (auto it = fields.constBegin(); it != fields.constEnd(); ++it) {
+        QJsonObject row;
+        row[QStringLiteral("field")] = it.key();
+        row[QStringLiteral("before")] = QString();
+        row[QStringLiteral("after")] = it.value().toString();
+        rows.append(row);
+    }
+    const QString detail = QString::fromUtf8(
+        QJsonDocument(rows).toJson(QJsonDocument::Compact));
+    DatabaseManager::instance().addOpLogOncePerDay(action, name, oper, detail);
+}
+
+void LanHttpServer::recordMobileSync(const QHttpServerRequest &req, const QString &api) const
+{
+    const QString rawIp = req.remoteAddress().toString();
+    const QString ip = rawIp.startsWith(QStringLiteral("::ffff:")) ? rawIp.mid(7) : rawIp;
+    QJsonObject fields;
+    fields[QStringLiteral("IP")] = ip;
+    fields[QStringLiteral("接口")] = api;
+    fields[QStringLiteral("状态")] = QStringLiteral("已同步");
+    logDailyOp(QStringLiteral("手机端同步"), QStringLiteral("手机端同步"),
+               QStringLiteral("系统"), fields);
+}
+
 void LanHttpServer::recordClient(const QString &ip, const QString &account, const QString &action) const
 {
     // 归一化 IPv4-mapped IPv6 地址（::ffff:192.168.x.x → 192.168.x.x）
     const QString k = ip.startsWith(QStringLiteral("::ffff:")) ? ip.mid(7) : ip;
-    QMutexLocker lock(&m_clientMutex);
-    ClientConn &c = m_clients[k];
-    c.ip = k;
-    if (!account.isEmpty())
-        c.account = account;
-    c.lastSeen = QDateTime::currentDateTime();
-    c.lastAction = action;
+    {
+        QMutexLocker lock(&m_clientMutex);
+        ClientConn &c = m_clients[k];
+        c.ip = k;
+        if (!account.isEmpty())
+            c.account = account;
+        c.lastSeen = QDateTime::currentDateTime();
+        c.lastAction = action;
+    }
+
+    QJsonObject fields;
+    fields[QStringLiteral("IP")] = k;
+    fields[QStringLiteral("账号/设备")] = account.isEmpty() ? QStringLiteral("（未登录）") : account;
+    fields[QStringLiteral("动作")] = action;
+    fields[QStringLiteral("状态")] = account.startsWith(QStringLiteral("设备:"))
+        ? QStringLiteral("下线机设备 %1 已连接").arg(k)
+        : account.isEmpty()
+            ? QStringLiteral("客户端 %1 已连接（未登录）").arg(k)
+            : QStringLiteral("客户端 %1 已连接，用户 %2 已登录").arg(k, account);
+    if (account.startsWith(QStringLiteral("设备:")))
+        logDailyOp(QStringLiteral("下线机端连接"), QStringLiteral("下线机设备端"),
+                   QStringLiteral("系统"), fields);
+    else
+        logDailyOp(QStringLiteral("客户机端连接"), QStringLiteral("客户机端"),
+                   QStringLiteral("系统"), fields);
 }
 
 QString LanHttpServer::accountFromToken(const QString &token) const
@@ -1560,8 +1786,16 @@ void LanHttpServer::recordWebClient(const QString &ip) const
     const QString k = ip.startsWith(QStringLiteral("::ffff:")) ? ip.mid(7) : ip;
     if (k.isEmpty())
         return;
-    QMutexLocker lock(&m_webMutex);
-    m_webClients.insert(k, QDateTime::currentDateTime());
+    {
+        QMutexLocker lock(&m_webMutex);
+        m_webClients.insert(k, QDateTime::currentDateTime());
+    }
+
+    QJsonObject fields;
+    fields[QStringLiteral("IP")] = k;
+    fields[QStringLiteral("状态")] = QStringLiteral("网页端 %1 已连接").arg(k);
+    logDailyOp(QStringLiteral("网页端连接"), QStringLiteral("网页端"),
+               QStringLiteral("系统"), fields);
 }
 
 QStringList LanHttpServer::webClients() const
@@ -1683,6 +1917,7 @@ QByteArray LanHttpServer::apiStock() const
     const QString weekStr = today.addDays(-6).toString(Qt::ISODate); // 近 7 天（含今天）
     const QString monthStr = today.toString(QStringLiteral("yyyy-MM"));
     const QString yearStr = today.toString(QStringLiteral("yyyy"));
+    const QString batchDate = db.batchQtyDate();
     QJsonArray arr;
     for (const QString &cat : DatabaseManager::categories()) {
         const QList<Product> ps = db.searchProducts(cat, QString(), -1);
@@ -1721,6 +1956,9 @@ QByteArray LanHttpServer::apiStock() const
             o[QStringLiteral("model")] = p.model;
             o[QStringLiteral("category")] = p.category;
             o[QStringLiteral("qty")] = latest;
+            o[QStringLiteral("batch_date")] = batchDate;
+            o[QStringLiteral("latest_qty_date")] = logs.isEmpty()
+                ? QString() : logs.first().recordDate.toString(Qt::ISODate);
             o[QStringLiteral("min_qty")] = p.minQty;
             o[QStringLiteral("max_qty")] = p.maxQty;
             o[QStringLiteral("day_use")] = dayUse;
@@ -1834,13 +2072,22 @@ section{flex:1;min-height:0;display:flex;flex-direction:column}
 .hd .logo:hover,.hd .brand:hover{opacity:.82}
 /* 关于页：隐藏入口（点页头 logo / 标题），不出现在导航里 */
 #pageAbout{overflow:auto;padding:26px 30px}
-.about-wrap{max-width:900px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+.about-wrap{max-width:1240px;margin:0 auto;display:grid;grid-template-columns:minmax(0,1.35fr) minmax(320px,0.75fr);gap:16px;align-items:start}
+.about-left{display:flex;flex-direction:column;gap:16px;min-width:0}
 .about-card{background:#22293C;border:1px solid rgba(255,255,255,.07);border-radius:12px;padding:20px 22px;box-shadow:0 8px 24px rgba(0,0,0,.18)}
+.about-logs{background:#20283A;border-color:rgba(67,207,124,.24)}
+.log-item{border-top:1px solid rgba(255,255,255,.07);padding:12px 0}
+.log-item:first-of-type{border-top:none;padding-top:4px}
+.log-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px}
+.log-name{font-size:13px;color:#43CF7C;font-weight:bold}
+.log-date{font-size:11px;color:rgba(255,255,255,.45)}
+.log-body{font-size:12.5px;line-height:1.75;color:rgba(255,255,255,.78);white-space:pre-wrap;word-break:break-word}
+.log-empty{color:rgba(255,255,255,.38);font-size:12px}
 .about-card h2{margin:0 0 12px;font-size:16px;color:#43CF7C}
 .about-card h3{margin:0 0 10px;font-size:14px;color:#fff}
 .about-card p,.about-card li{color:rgba(255,255,255,.78);font-size:13px;line-height:1.9;margin:0}
 .about-card ul{margin:0;padding-left:20px}
-.about-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.about-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
 .about-row{display:flex;gap:18px;align-items:flex-start}
 .about-meta{color:rgba(255,255,255,.55);font-size:12px;line-height:1.9;min-height:76px;word-break:break-all}
 .about-btn{display:inline-block;background:#43CF7C;color:#0B1F14;border:none;border-radius:8px;padding:9px 18px;font-weight:bold;font-size:13px;text-decoration:none;text-align:center;cursor:pointer}
@@ -1860,6 +2107,7 @@ section{flex:1;min-height:0;display:flex;flex-direction:column}
 .about-card h3{margin:12px 0 6px}
 .about-fn{margin:0;padding-left:0;list-style:none;color:rgba(255,255,255,.78);font-size:13px;line-height:1.9}
 .about-fn b,.about-card p b{color:#43CF7C}
+@media(max-width:980px){.about-wrap{grid-template-columns:1fr}}
 @media(max-width:760px){.about-grid{grid-template-columns:1fr}.about-row{flex-direction:column}}
 button.btn-ghost{background:rgba(255,255,255,.12);color:#fff;font-weight:normal}
 button.btn-ghost:hover{background:rgba(255,255,255,.2)}
@@ -1904,6 +2152,8 @@ section[hidden]{display:none}
 #stockTbl tr.row-ok td:first-child{border-left-color:#43CF7C}
 #stockTbl tr.row-low td{background:rgba(224,108,117,.16);color:#ff9aa3}
 #stockTbl tr.row-low td:first-child{border-left-color:#E06C75}
+#stockTbl tr.row-stale td{background:rgba(199,155,255,.16);color:#dcc6ff}
+#stockTbl tr.row-stale td:first-child{border-left-color:#C79BFF}
 #stockTbl tr.row-over td{background:rgba(229,192,123,.16);color:#f5d18a}
 #stockTbl tr.row-over td:first-child{border-left-color:#E5C07B}
 #stockTbl tr.sel td{outline:1px solid rgba(255,255,255,.3);outline-offset:-1px}
@@ -1999,10 +2249,11 @@ button.sort-reset.on{background:rgba(67,207,124,.18);color:#8ef0bb}
 <!-- 隐藏的关于页：只能从页头 logo / 标题进入，导航中不出现 -->
 <section id="pageAbout" hidden>
  <div class="about-wrap">
+  <div class="about-left">
   <!-- ① 公司信息：与 PC 端「关于」页首同款居中排版 -->
   <div class="about-card about-center">
    <img class="about-logo" src="/logo.png" alt="南都">
-   <div class="about-name">南都图纸管理</div>
+   <div class="about-name">南都工作平台</div>
    <div class="about-ver">版本号：__BUILD_DATE__（构建日期）</div>
    <div class="about-contact">河南南都汽车电子有限公司<br>
       河南省南阳市卧龙区天佑产业园 24 号楼 2 楼 / 3 楼 / 4 楼<br>
@@ -2047,6 +2298,12 @@ button.sort-reset.on{background:rgba(67,207,124,.18);color:#8ef0bb}
      </div>
      <div class="about-note" id="apkUrl">扫码地址：—</div>
     </div>
+    <div>
+     <h3>下线机设备端（AutoIt）</h3>
+     <div class="about-meta" id="devMeta">正在读取版本信息…</div>
+     <a class="about-btn" id="devDl" href="/api/update/device/package?arch=x86" download>下载设备端</a>
+     <div class="about-note">WinXP / Win10 共用一套 x86 包；设备端主界面也可点「检查更新」覆盖安装。</div>
+    </div>
    </div>
   </div>
 
@@ -2069,6 +2326,13 @@ button.sort-reset.on{background:rgba(67,207,124,.18);color:#8ef0bb}
    <h3>手机端 / 网页端</h3>
    <p>手机端：离线同步数据库，随时在手机上查看产品信息；扫码识别物料号后，直接展示对应产品详情。</p>
    <p>网页端：局域网内在线查看产品详情与图纸，并统计产品库存。</p>
+   <h3>下线机设备端</h3>
+   <ol class="about-fn">
+    <li><b>01</b>　派工执行：从服务器拉取下线任务，按机台执行开始、填数、打印和完成上报。</li>
+    <li><b>02</b>　自动操作：对接现场下线软件自动填写数据；运行中居中提示，可按 ESC 中断。</li>
+    <li><b>03</b>　标签打印：TSPL 打印 40mm × 100mm 标签，字体最小 24 号，端子值支持两行显示，按线径分捆打印。</li>
+    <li><b>04</b>　自更新与日志：按机台号和设备密钥鉴权，上报打印与设备日志，可检查服务器新版本并覆盖安装。</li>
+   </ol>
   </div>
 
   <!-- ⑤ 技术信息：与 PC 端「关于」一致 -->
@@ -2083,6 +2347,32 @@ button.sort-reset.on{background:rgba(67,207,124,.18);color:#8ef0bb}
       HEIC 解码：libheif 1.23.7 + libde265 1.1.3（QLibrary 动态加载）<br>
       图纸浏览：Qt Pdf / Qt PdfWidgets / Qt Svg<br>
       安装包：Qt Installer Framework 4.11（binarycreator / windeployqt）</p>
+   <h3>下线机设备端</h3>
+   <p>脚本与编译：AutoIt 3.3.16.1 / Aut2Exe，统一编译为 x86 exe，WinXP 与 Win10 共用<br>
+      通信方式：HTTP REST（/api/device/auth、/api/data、/api/write、/api/update/device/*）<br>
+      标签打印：TSPL · Deli DL-720C · 40mm × 100mm · 203dpi；Win32 Raw Printer 主链路<br>
+      自更新：build_stamp 识别同日重编，校验 HTTP 200 / 文件大小 / PE 头后提权覆盖</p>
+  </div>
+  </div>
+  <!-- 右侧：用户上传安装包时填写的更新日志（PC / 网页 / 手机 / 下线机） -->
+  <div class="about-card about-logs">
+   <h2>版本更新日志</h2>
+   <div class="log-item">
+    <div class="log-head"><span class="log-name">PC 客户端</span><span class="log-date" id="logPcDate">—</span></div>
+    <div class="log-body" id="logPcText">正在读取…</div>
+   </div>
+   <div class="log-item">
+    <div class="log-head"><span class="log-name">网页端</span><span class="log-date" id="logWebDate">—</span></div>
+    <div class="log-body" id="logWebText">正在读取…</div>
+   </div>
+   <div class="log-item">
+    <div class="log-head"><span class="log-name">手机端（Android）</span><span class="log-date" id="logApkDate">—</span></div>
+    <div class="log-body" id="logApkText">正在读取…</div>
+   </div>
+   <div class="log-item">
+    <div class="log-head"><span class="log-name">下线机设备端</span><span class="log-date" id="logDevDate">—</span></div>
+    <div class="log-body" id="logDevText">正在读取…</div>
+   </div>
   </div>
  </div>
 </section>
@@ -2092,8 +2382,8 @@ if(location.search.indexOf("stock")>=0){
  document.getElementById("brand").textContent="南都库存查询";
  document.title="南都库存查询";
 }else if(location.search.indexOf("about")>=0){
- document.getElementById("brand").textContent="南都图纸管理";
- document.title="南都图纸管理";
+ document.getElementById("brand").textContent="南都工作平台";
+ document.title="南都工作平台";
 }
 // 与 PC / 手机端一致：搜索行在上、分类行在下；分类首位「所有类别」= 不限分类；
 // 搜索范围由当前页签决定，「所有类别」下不显示各分类的特有字段。
@@ -2167,7 +2457,7 @@ function go(pg){
  document.getElementById("pageAbout").hidden=!a;
  document.getElementById("navQuery").className=q?"on":"";
  document.getElementById("navStock").className=s?"on":"";
- const title=a?"南都图纸管理":(q?"南都图纸查询":"南都库存查询");
+ const title=a?"南都工作平台":(q?"南都图纸查询":"南都库存查询");
  document.getElementById("brand").textContent=title;
  document.title=title; // 浏览器标签标题同步切换
  if(s)loadStock(); // 每次切到库存页都重新取数
@@ -2180,6 +2470,7 @@ function sizeText(n){n=Number(n)||0;return n>1048576?(n/1048576).toFixed(1)+" MB
 function setPkgUi(prefix,o,fallbackName){
  const ok=!!(o&&o.available);
  const meta=document.getElementById(prefix+"Meta"),dl=document.getElementById(prefix+"Dl");
+ const urls={pc:"/api/update/package",apk:"/api/update/android/package",dev:"/api/update/device/package?arch=x86"};
  if(!ok){
   meta.textContent="尚未上传安装包，请联系管理员在服务器上传后再下载。";
   dl.classList.add("off");
@@ -2189,9 +2480,18 @@ function setPkgUi(prefix,o,fallbackName){
  meta.innerHTML="版本："+esc(o.version||"—")+"<br>文件："+esc(o.file||"—")
   +"<br>大小："+sizeText(o.size)+(o.uploaded_at?"<br>上传："+esc(o.uploaded_at):"");
  dl.classList.remove("off");
- dl.setAttribute("href",prefix==="pc"?"/api/update/package":"/api/update/android/package");
+ dl.setAttribute("href",urls[prefix]||"#");
  dl.setAttribute("download",o.file||fallbackName);
  return true;
+}
+// 右侧更新日志：日期取安装包上传时间，内容取上传时填写的 changelog
+function setLog(prefix,o,key){
+ const date=document.getElementById(prefix+"Date"),body=document.getElementById(prefix+"Text");
+ if(!date||!body)return;
+ const text=(o&&o[key||"changelog"])||"";
+ date.textContent=(o&&o.uploaded_at)?("更新："+esc(o.uploaded_at)):"更新日期：—";
+ body.textContent=String(text).trim()?text:"暂无更新日志（上传安装包时可填写）";
+ body.classList.toggle("log-empty",!String(text).trim());
 }
 // 静态二维码：内容固定，不随访问地址变化；二维码图片由管理员生成后作为资源打包
 const APK_QR_URL="http://192.168.1.16:8080/api/update/android/package";
@@ -2200,26 +2500,48 @@ async function loadAbout(){
   +"<br>手机与电脑需处于同一局域网；服务器 IP 或端口变更时，请重新生成二维码。";
  try{
   const r=await fetch("/api/update/info",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
-  setPkgUi("pc",await r.json(),"ND_DrawingManagement_PC.exe");
- }catch(e){document.getElementById("pcMeta").textContent="版本信息读取失败："+e.message;}
+  const info=await r.json();
+  setPkgUi("pc",info,"南都工作平台_Setup.exe");
+  setLog("logPc",info);
+  setLog("logWeb",info,"changelog_web");
+ }catch(e){
+  document.getElementById("pcMeta").textContent="版本信息读取失败："+e.message;
+  setLog("logPc",null);setLog("logWeb",null);
+ }
  try{
-  setPkgUi("apk",await(await fetch("/api/update/android/info")).json(),"ND_DrawingManagement.apk");
- }catch(e){document.getElementById("apkMeta").textContent="版本信息读取失败："+e.message;}
+  const info=await(await fetch("/api/update/android/info")).json();
+  setPkgUi("apk",info,"ND_DrawingManagement.apk");
+  setLog("logApk",info);
+ }catch(e){
+  document.getElementById("apkMeta").textContent="版本信息读取失败："+e.message;
+  setLog("logApk",null);
+ }
+ try{
+  const info=await(await fetch("/api/update/device/info?arch=x86")).json();
+  setPkgUi("dev",info,"下线机设备x86.exe");
+  setLog("logDev",info);
+ }catch(e){
+  document.getElementById("devMeta").textContent="版本信息读取失败："+e.message;
+  setLog("logDev",null);
+ }
 }
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
 function fmt(d){return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");}
 function dayOffset(n){const d=new Date();d.setDate(d.getDate()-n);return fmt(d);}
+function isStaleQty(p){const b=p.batch_date,l=p.latest_qty_date,q=Number(p.qty)||0;return !!(b&&l&&l<b&&q!==0);}
+function staleQtyDays(p){const b=new Date((p.batch_date||"")+"T00:00:00"),l=new Date((p.latest_qty_date||"")+"T00:00:00");return Math.max(1,Math.round((b-l)/86400000));}
 
-// 库存清单顺序：低于下限 → 高于上限 → 安全区间内(绿色) → 有数量但未设预警 → 其余；
+// 库存清单顺序：数量陈旧(紫) → 低于下限(红) → 高于上限(黄) → 安全区间内(绿) → 有数量但未设预警 → 其余；
 // 组内保持接口返回的原始顺序（分类 / 物料编码）。
 function stockRank(p){
  const q=Number(p.qty)||0,mn=Number(p.min_qty)||0,mx=Number(p.max_qty)||0;
  const warn=(mn!==0||mx!==0);
- if(warn&&q<mn)return 0;
- if(warn&&q>mx)return 1;
- if(warn)return 2;   // 已设预警且数量在安全区间内（绿色）
- if(q>0)return 3;    // 有数量但未设预警
- return 4;           // 无数量且未设预警
+ if(isStaleQty(p))return 0; // 非 0 且批量导入日之后未更新的旧数量，置顶并标紫
+ if(warn&&q<mn)return 1;
+ if(warn&&q>mx)return 2;
+ if(warn)return 3;   // 已设预警且数量在安全区间内（绿色）
+ if(q>0)return 4;    // 有数量但未设预警
+ return 5;           // 无数量且未设预警
 }
 )HTML";
     page += R"PAGE2(async function loadStock(){
@@ -2256,7 +2578,7 @@ function renderStockTable(){
   const k=stockSort.key,dir=stockSort.dir;
   rows.sort((a,b)=>((Number(a[k])||0)-(Number(b[k])||0))*dir);
  }
- const alarm=stockRows.filter(p=>stockRank(p)<=1).length;
+ const alarm=stockRows.filter(p=>stockRank(p)<=1).length; // 陈旧 + 低于下限
  const state=stockSort.key?`按${SORT_LABEL[stockSort.key]}${stockSort.dir>0?"从小到大":"从大到小"}`:"规则排序";
  document.getElementById("stockCount").textContent=(kw?`匹配 ${rows.length} / 共 ${stockRows.length} 项`:`共 ${stockRows.length} 项 · 报警 ${alarm} 项`)+` · ${state}`;
  document.getElementById("btnSortReset").className="sort-reset"+(stockSort.key?"":" on");
@@ -2268,14 +2590,17 @@ function renderStockTable(){
  if(!rows.length)
   h+="<tr><td colspan='8' style='text-align:center;padding:36px;color:rgba(255,255,255,.45)'>"+(kw?"没有匹配的产品":"暂无产品数据")+"</td></tr>";
  rows.forEach(p=>{
-  let cls="row-none";
+  let cls="row-none",qtyText=String(p.qty),stale=isStaleQty(p);
   const mn=Number(p.min_qty)||0,mx=Number(p.max_qty)||0,q=Number(p.qty)||0;
-  if(mn!==0||mx!==0){
+  if(stale){
+   cls="row-stale";
+   qtyText=`${p.qty}（${staleQtyDays(p)}天前）`;
+  }else if(mn!==0||mx!==0){
    if(q<mn)cls="row-low";
    else if(q>mx)cls="row-over";
    else cls="row-ok";
   }
-  h+=`<tr data-id="${p.id}" class="${cls}" onclick="loadStockDetail(${p.id},this)"><td>${esc(p.material_code)}</td><td>${esc(p.name)}</td><td>${esc(p.model)}</td><td class="qty-num num">${p.qty}</td><td class="num use-day">${p.day_use||0}</td><td class="num">${p.week_use||0}</td><td class="num">${p.month_use||0}</td><td class="num">${p.year_use||0}</td></tr>`;
+  h+=`<tr data-id="${p.id}" class="${cls}" onclick="loadStockDetail(${p.id},this)"><td>${esc(p.material_code)}</td><td>${esc(p.name)}</td><td>${esc(p.model)}</td><td class="qty-num num">${qtyText}</td><td class="num use-day">${p.day_use||0}</td><td class="num">${p.week_use||0}</td><td class="num">${p.month_use||0}</td><td class="num">${p.year_use||0}</td></tr>`;
  });
  document.getElementById("stockTbl").innerHTML=h+"</tbody>";
 }
@@ -2445,7 +2770,8 @@ function renderStock(p,d){
  const q=Number(p.qty)||0;
  const noWarn=(mn===0&&mx===0);
  let state="未设预警",color="rgba(255,255,255,.65)";
- if(!noWarn){
+ if(isStaleQty(p)){state=`数量 ${staleQtyDays(p)} 天未更新`;color="#c79bff";}
+ else if(!noWarn){
   if(q<mn){state="低于下限";color="#ff9aa3";}
   else if(q>mx){state="高于上限";color="#f5d18a";}
   else{state="库存正常";color="#8ef0bb";}

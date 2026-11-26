@@ -1,492 +1,336 @@
 # 南都工作平台（ND_DrawingManagement）现状文档
 
-> 这份文档是**项目单一事实源**（Single Source of Truth）。任何接手本工程的 AI 先读这里，再动代码。发现不一致请先更正本文档，再改代码。
-> 最后更新：2026-11-19（b33：接管 WinHttp 的 COM 异常，服务器连不上时弹中文友好提示而非 AutoIt 原生错误框；HTTP 每个 COM 调用补 @error 检查；启动刷新失败即提示）
+> 本文件是项目现状的单一事实源。接手改动前先读这里；发现文档与代码不一致时，先修正文档再改代码。
+>
+> 最后更新：2026-11-26。当前基线：PC 端安装包 stamp `20261126195552`，设备端安装包 `下线机设备20261123-x86.exe`。
 
 ---
 
-## 1. 项目定位
+## 1. 项目定位与目录
 
-**历史**：最初是「图纸管理平台」，单一 Qt/C++ 桌面端，管产品图纸的录入/查询/图纸归档。
-
-**现状**：已升级为「南都工作平台」，多端协同：
-
-| 端 | 语言/技术 | 目录 | 角色 |
+| 端 | 技术 | 目录 | 角色 |
 |---|---|---|---|
-| PC 主程序 | Qt 6.8.3 / C++17 / CMake | `ND_DrawingManagement_PC/` | **权威数据源**：唯一写入点，局域网 HTTP 服务端口 8080 |
-| 手机端 | Kotlin / Android | `ND_DrawingManagement_Android/` | 离线只读 + 增量同步，管端子线束库存、扫码入库 |
-| 下线机 | AutoIt 3 | `ND_DrawingManagement_Device/` | 现场设备：通过 HTTP 取 PC 端下发的下线任务 → 执行 → 回写结果 + 打印标签 |
+| PC 主程序 | Qt 6.8.3 / C++17 / CMake | `ND_DrawingManagement_PC/` | 权威数据源，内置 HTTP 服务端口 `8080`，所有业务数据由服务器主机落盘 |
+| 手机端 | Kotlin / Android | `ND_DrawingManagement_Android/` | 离线只读 + 增量同步，管端子线束库存和扫码入库 |
+| 下线机 | AutoIt 3 | `ND_DrawingManagement_Device/` | 通过 HTTP 取下线任务、执行填数、回写结果、打印标签 |
 
-根目录 `build/` 是旧版残留的构建目录（用旧源码时生成），**新构建全部走 `ND_DrawingManagement_PC/CMakeLists.txt`**。
-
----
-
-## 2. PC 端模块现状（ND_DrawingManagement_PC/）
-
-### 2.1 构建
-- `CMakeLists.txt`：Qt 6.8.3 + C++17
-- 编译选项已加 UTF-8（MSVC `/utf-8`，GNU `-finput-charset -fexec-charset`）
-- 运行时资源目录：`exe 同级的 data/`（SQLite 数据库 nd_drawings.db）、`exe 同级的 ocr/PaddleOCR-json/`（PaddleOCR-json v1.4.1 离线引擎）
-
-### 2.2 一级 / 二级导航（mainwindow.cpp）
-- 一级菜单 `m_menuGroup`：0图纸 / 1线束 / 2工具 / 3设置（网页为外链不入组）
-- 二级子栏 `m_subBarStack`：0图纸子栏 / 1线束子栏
-
-### 2.3 页面栈 `m_stack`（8 页）
-
-| 页索引 | 所属板块 | 类 | 文件 | 入口 |
-|---|---|---|---|---|
-| 0 | 图纸 | MainWindow 内嵌 body（主界面 + 分类 Tab + 搜索 + 列表 + 图纸预览） | mainwindow.cpp | 菜单"图纸查询" |
-| 1 | 图纸 | EntryDialog | ui/entrydialog.cpp | 菜单"录入" |
-| 2 | 图纸 | ManagePage | ui/managepage.cpp | 菜单"管理"（管理员验证） |
-| 3 | 全局 | SettingsDialog | ui/settingsdialog.cpp | 菜单"设置" |
-| 4 | 工具 | ToolsPage | ui/toolspage.cpp | 菜单"工具" |
-| 5 | 线束 | MoldTerminalPage（模具端子录入） | ui/moldterminalpage.cpp | 菜单"模具端子录入" |
-| 6 | 线束 | CutTaskPage（下线任务） | ui/cuttaskpage.cpp | 菜单"下线任务" |
-| 7 | 线束 | MoldQueryPage（模具端子查询） | ui/moldquerypage.cpp | 菜单"模具端子查询" |
-
-其他独立窗口：
-- OCR 图片拖入框 `OcrImageDrop`：工具栏里的缩略图，拖图进去直接 OCR → 多型号搜索（ui/ocrimagedrop.cpp）
-- OCR 结果浮层 `OcrResultPopup`：右侧半透明面板（ui/ocrresultpopup.cpp）
-- 登录遮罩 `OverlayMask`：账号密码卡片（ui/overlaymask.cpp）
-- 统一提示窗 `NdMessageBox`：黑色半透明蒙版 + 深色圆角卡片，**所有 QMessageBox 已替换**（ui/ndmessagebox.cpp）
-- 版本更新 Dialog：ui/updatedialog.cpp
-- 更改记录 Dialog：ui/changelogdialog.cpp
-- 角色管理 Dialog：ui/roledialog.cpp
-- 物料编码查询 Dialog：ui/materialcodedialog.cpp
-
-### 2.4 数据库表（db/databasemanager.cpp）
-
-基础表（原图纸平台）：
-- `product`：产品主表，分类 + 型号唯一
-- `drawing`：图纸路径、类型（下发图/会签图）、图纸时间、归档路径（原文件）
-- `product_ext`：分类特有字段 KV
-- `field_config`：各分类特有字段定义（field_key → 中文标签、显示顺序）
-- `change_log`：更改记录（产品级，填写的"更改说明"自动追加）
-- `user`：账号密码、角色（admin/user/viewer）
-
-扩展示表（本次迭代新增）：
-- `app_meta`：应用元信息（当前 PC 安装包版本、Android APK 版本）
-- `product_qty_log`：每日结存数量日志（手机端库存页算用量/趋势图）
-- `op_log`：用户操作日志（登录、写操作）
-- `stock_batch` / `stock_archive`：库存批次/归档
-- `chip_item`：芯片/端子主数据
-- `mold_item`：模具端子主数据（分类、型号、端子编号、Pin 数、物料编码等）
-- `cut_harness`（旧库 `cut_batch` 自动迁移，name 列存表格型号、batch_no 存表格批次号）/ `cut_item` / `cut_task` / `cut_machine` / `cut_rule` / `cut_device` / `cut_device_state` / `cut_print_log`：下线机业务一整套
-
-### 2.5 PC 端样式与设备端界面现状（2026-11-19）
-- `mainwindow.cpp` 的 `#darkMenuTabs` QSS 已补全：`QTabBar`、`QTabBar::tab`、`QStackedWidget` 均使用深色背景；`toolspage.cpp` / `settingsdialog.cpp` 的 `QTabWidget` 与 `tabBar()` 均开启 `WA_StyledBackground`，修复工具页/设置页二级菜单右侧背景与内容区不一致。
-- 设备端 `CutDevice.au3` 当前为右侧竖长浮窗（430×560，贴桌面右下角，`WS_POPUP + TOPMOST + TOOLWINDOW`），主窗口自适应桌面尺寸，三个自绘标签按钮（全部/未完成/已完成）+ 底部完整详情区；按钮绿色（开始/打印）、红色（已完成）、中性灰（其余），确认文案统一为「已完成」。
-- 设备设置页已移除机台名称输入，只保留机台号下拉；机台名由 `_MachineName()` 按 1~5 生成（一号机…五号机）。设置密码弹窗统一 `0x2B3046` 深灰背景，设置项文字统一白色。
+根目录 `build/` 为旧版残留，新构建一律走 `ND_DrawingManagement_PC/CMakeLists.txt` 或 `ND_DrawingManagement_Device/build_device.ps1`。
 
 ---
 
-## 3. HTTP 服务器（server/lanhttpserver.cpp，端口 8080）
+## 2. 当前运行路径与构建
 
-### 3.1 只读网页（浏览器直接访问）
-- `GET /` → 内嵌查询网页（HTML，深色风格，主界面/录入/管理/设置四屏）
-- `GET /drawing?id=` → 图纸文件（图片/PDF 原样输出，浏览器预览）
+### 2.1 PC 端
 
-### 3.2 手机端离线同步（HTTP GET，无鉴权）
-- `GET /api/sync/schema` → 数据库 schema 版本号
-- `GET /api/sync/meta` → 服务器时间 / 存储根路径
-- `GET /api/sync/products?since=ISO时间` → 增量产品（since 空 = 全量，含 ext 字段）
-- `GET /api/sync/drawings?since=ISO时间` → 增量图纸记录（含相对存储根的路径）
-- `GET /api/sync/qty_logs?since=ISO时间` → 每日结存数量日志
-- `GET /api/sync/categories` → 产品分类列表
-- `GET /api/sync/fields` → 各分类特有字段定义
-- `GET|HEAD /api/sync/file?path=相对路径[&i=N&total=M]` → 二进制图纸 / HEAD 仅返回大小
+- 默认工作根：`E:/HouYawei/0000图纸`（可由 `QSettings storage/root` 覆盖）。
+- 数据库：`E:/HouYawei/0000图纸/数据库/nd_drawings.db`。
+- 安装包数据目录：`ND_DrawingManagement_PC/installer/packages/com.nd.ndmpc/data/`。
+  - `ND_DrawingManagement_PC.exe`
+  - `version.txt`：`version=yyyy-MM-dd`、`stamp=yyyyMMddHHmmss`，用于检查更新识别同日重编。
+- 构建目录：`ND_DrawingManagement_PC/_build_check`（当前可用 MinGW/Ninja 配置）。
 
-### 3.3 PC 客户端鉴权接口
-- `POST /api/auth/login` → 校验账号密码，返回 token 与角色（token 仅内存保存，服务器重启后需重新登录）
-- `POST /api/data` → 只读查询（action 分发，无需 token；含 `list_op_logs` 用户操作日志）
-- `POST /api/write` → 写操作（action 分发，必须带有效 token，服务端统一落盘）
+```powershell
+$env:PATH = "D:\Qt\Tools\mingw1310_64\bin;D:\Qt\Tools\Ninja;D:\Qt\Tools\CMake_64\bin;$env:PATH"
+& "D:\Qt\Tools\CMake_64\bin\cmake.exe" --build "ND_DrawingManagement_PC\_build_check" --config Release
+```
 
-### 3.4 下线机设备接口（AutoIt 端调用）
-- `POST /api/device/auth` → `machineNo + deviceKey` 鉴权，返回 token
-- 读任务：`POST /api/data` action=`cut_query` what=`tasks`（按 `machineId` 过滤；PC 端还支持 batches/machines/rules）
-- 写结果：`POST /api/write` action=`cut_write`；当前设备端实际使用 op=`start_task` / `confirm_task` / `log_print`，服务端另支持 `finish_task` / `commit_dispatch` / `retask` 等 PC 派工 op
-- 检查更新：`POST /api/update/info` `kind=device` + `arch=x86|x64`，下载 `GET /api/update/device/package?arch=x86|x64`（免登录，按位数取对应包）
+构建后把 `_build_check\bin\ND_DrawingManagement_PC.exe` 同步到 installer data，并更新 `stamp`。
 
-### 3.5 版本管理（三端统一机制）
+### 2.2 设备端
 
-后端统一：`PackageKind { Pc, Android, Device }`。**PC Qt 本体只构建/分发 64 位**；只有 AutoIt 下线机 exe 需要区分 `PackageArch { X86, X64 }`，两种位数各留最新一份、元数据分开。
+- 只发布 **x86 一套包**，XP / Win10 共用：`下线机设备yyyyMMdd-x86.exe`。
+- 版本号在 `CutDevice.au3` 的 `$gAppVerBase = "yyyyMMdd"`，build 脚本读取后生成文件名。
+- 配置与日志目录：`D:\ND_DrawingManagement_Device\`。
+  - `config.ini`
+  - `logs\update.log`：设备端自更新日志。
+- 构建脚本：`ND_DrawingManagement_Device/build_device.ps1`，完成 Au3Check + Aut2Exe，已增加 Aut2Exe 异步落盘等待。
 
-**HTTP 接口**：
-- `POST /api/update/info` — PC 设置页查询最新版本（body 带 `kind=pc|android|device`，device 可带 `arch=x86|x64`）
-- `POST /api/update/upload` — PC 设置页上传安装包（分块 1MB，body 带 `kind` + `arch`）
-- `GET  /api/update/package` — 下载 PC 安装包（不区分位数）
-- `GET  /api/update/android/info` — 手机 APP 免登录查询
-- `GET  /api/update/android/package` — 手机 APP 免登录下载 APK
-- `GET  /api/update/device/info?arch=x86|x64` — **下线机 Device 免登录查询**（AutoIt 端调用）
-- `GET  /api/update/device/package?arch=x86|x64` — **下线机 Device 免登录下载 exe**（AutoIt 端调用）
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "ND_DrawingManagement_Device\build_device.ps1"
+```
 
-**元数据文件**（服务器 installer/ 目录）：
-- `update.json` → PC 安装包元数据
-- `update_android.json` → 手机 APK 元数据
-- `update_device_x86.json` / `update_device_x64.json` → 下线机 32/64 位 exe 元数据（旧 `update_device.json` 只作兼容占位）
-- 安装包文件名：`ND_DrawingManagement_PC.exe`（64 位）/ `ND_DrawingManagement.apk` / `CutDevice_yyyyMMdd-bXX-x86.exe` / `CutDevice_yyyyMMdd-bXX-x64.exe`
+### 2.3 手机端
 
-**版本号格式**：
-- **PC 端**：`PackageKind::Pc` → 从 `app_meta` 表读 `version` 字段（如 `1.0.0`），不区分位数
-- **手机 APK**：从文件名提取日期（`ND_DrawingManagement_v1.0_2026-11-09.apk` → `2026-11-09`），取不到用文件修改时间
-- **下线机 Device**：`yyyyMMdd-bXX-x86` / `yyyyMMdd-bXX-x64`，完整版本号来自 exe 文件名；AutoIt 运行时 `$gAppVer = $gAppVerBase & "-" & $gAppArch`
+```bash
+cd ND_DrawingManagement_Android
+./gradlew assembleDebug
+```
 
-**PC 设置页 UI**：版本管理 Tab 有 PC 安装包、手机 APK、**下线机 32 位**、**下线机 64 位** 四个上传区块（默认路径 `E:\HouYawei\01.QTProject\ND_DrawingManagement\ND_DrawingManagement_Device`）。旧客户端不带 `arch` 时，服务端默认按 **x86** 处理（现场 4 台 WinXP）。
+APK 版本仍按文件名/修改日期识别。
 
 ---
 
-## 4. 架构红线（AI 接手时必须遵守）
+## 3. PC 端模块现状
 
-1. **服务器主机是唯一写入点**。PC 客户端（`/api/write`）、下线机（`/api/write`）都走 HTTP 接口写，不直接操作 SQLite。客户端连离线同步都只读 `product_qty_log` / `drawing` 的增量，不写入。
-2. **数据库路径**：`exe 目录/data/nd_drawings.db`。图纸文件归档路径 `E:\HouYawei\0000图纸\<分类>\<型号>\<原文件名>`，保留原名、重名加时间戳。
-3. **分类七类**：控制器 / 电器盒 / 开关 / 传感器 / 仪表 / 线束 / 方向盘。
-4. **图纸类型两类**：下发图 / 会签图。OCR 识别到「外发」「下发」按下发图；「会签」按会签图；都没有按默认下发图。
-5. **OCR 引擎**：PaddleOCR-json v1.4.1 离线（`ocr/PaddleOCR-json/PaddleOCR-json.exe -image_path=... -ensure_ascii=false`）。识别**只送右下角标题栏区域**（起点 45%，宽高不足 1800px 先放大到 1800），准确率已验证可接受。
-6. **界面风格**：深色（#22293C 底 / #2B3046 面板）、自绘无边框窗口、QPainter 画窗口按钮、遮罩弹窗用 OverlayMask + NdMessageBox；所有提示窗必须用 NdMessageBox（已替换完 QMessageBox，残留 0 处）。
-7. **Qt 版本**：当前构建环境是 Qt 6.8.3 MSVC 2022。MinGW 套件仅在命令行编译验证（用户本地 Qt Creator 用 MSVC）。
+### 3.1 页面栈 `m_stack`
+
+| 页索引 | 板块 | 类 / 文件 | 登录要求 |
+|---:|---|---|---|
+| 0 | 图纸 | `MainWindow` 内嵌 body（分类、搜索、列表、预览） | 免登录 |
+| 1 | 图纸 | `EntryDialog` / `ui/entrydialog.cpp` | 需登录 |
+| 2 | 图纸 | `ManagePage` / `ui/managepage.cpp` | 需登录 |
+| 3 | 全局 | `SettingsDialog` / `ui/settingsdialog.cpp` | 免登录，用于改服务器地址/角色，避免旧 IP 死锁 |
+| 4 | 工具 | `ToolsPage` / `ui/toolspage.cpp` | 免登录 |
+| 5 | 线束 | `MoldTerminalPage` / `ui/moldterminalpage.cpp` | 需登录 |
+| 6 | 线束 | `CutTaskPage` / `ui/cuttaskpage.cpp` | 需登录 |
+| 7 | 线束 | `MoldQueryPage` / `ui/moldquerypage.cpp` | 免登录 |
+
+离线时免登录查询页不得发同步 HTTP：`MoldQueryPage`、`ChipQueryPage` 都先检查 `RemoteApiClient::reachable()`。
+- 启动时若本机保存过 `login/user` 与 `login/password`，首轮加载后自动静默登录；验证失败保持未登录且不弹窗；主动退出登录会清除保存凭据，避免下次又被自动登录。
+
+### 3.2 独立窗口 / 公共控件
+
+- `NdMessageBox`：统一深色半透明提示窗，禁止再使用原生 `QMessageBox`。
+- `NdCheckBox`：统一勾选框，选中态为方框内白色对勾，禁止绿色实心块。
+- `OverlayMask`：通用遮罩基类。
+- `OcrImageDrop`、`OcrResultPopup`：图纸 OCR 拖入框和结果浮层。
+- `UpdateDialog`、`ChangeLogDialog`、`RoleSelectDialog`、`MaterialCodeDialog`：版本更新、更改记录、角色选择、物料编码/数量录入面板。
+
+### 3.3 核心数据表
+
+- `product` / `product_ext` / `field_config` / `drawing` / `change_log` / `user`
+- `app_meta`：应用元信息，当前也保存 `qty_batch_import_date`。
+- `product_qty_log`：每日结存数量日志。
+- `op_log`：用户操作日志，`detail` 统一使用 JSON 数组：`[{"field":"…","before":"…","after":"…"}]`。
+- `stock_batch` / `stock_archive`：库存批次/归档。
+- `chip_item`、`mold_item`：芯片/端子、模具端子主数据。
+- 下线业务：`cut_harness` / `cut_item` / `cut_task` / `cut_machine` / `cut_rule` / `cut_device_state` / `cut_print_log`。
+
+### 3.4 关键业务口径
+
+- 产品唯一性：`分类 + 型号`。
+- 图纸类型：下发图 / 会签图；OCR 识别到外发/下发按下发图，会签按会签图，其余默认下发图。
+- 分类：控制器 / 电器盒 / 开关 / 传感器 / 仪表 / 线束 / 方向盘。
+- 下线材料归组：`截面 + 颜色`。该策略会让机台任务数量不均，但每台机少换线，是现场确认的取舍。
+- 已派工任务列表按 `cutSectionNumber()` 数值升序 + 颜色排序，避免字符串排序把 `4.0` 排到 `0.5` 前。
+- 生产计划 ID 列表显示连续序号；真实数据库 ID 存 `Qt::UserRole`，显示序号不参与外键。
+- `xx改xx / xx改为xx` 规则只取“改”后面的有效编码参与匹配。
+
+### 3.5 操作日志规范
+
+- 写入统一走 `DatabaseManager::addOpLog()`；连接类每日日志走 `DatabaseManager::addOpLogOncePerDay()`。
+- 手机端登录/同步、客户机端连接、下线机端连接、网页端连接：每类每天只记一条，用户名为“系统”，详情记录 IP / 设备 / 接口 / 状态；同日再次连接时刷新该行详情与时间，不按 IP 拆成多条。
+- 用户日志列表从详情解析连接信息，在“名称”列显示“手机 IP 已同步”“客户端 IP 已连接，用户 X 已登录”“网页端 IP 已连接”等具体文案；底部状态栏同步使用同一口径。
+- `model`：真实型号；没有型号的业务（如部分打印）才允许为空。
+- `name`：用户可识别对象，例如下线任务号 `20261123-37`；派单规则日志显示“匹配值 → 目标机台”。
+- `detail`：必须是 JSON 变更数组，使用 `opRow()` + `opRowsJson()`；不要写普通文本，否则详情显示“无字段变化”。旧的非 JSON 详情按“日志说明”兼容显示。
+- 任务改派详情：`任务 XXXX 的机台 | 旧机台 → 新机台`。
+- 下线任务完成/报产详情：真实型号 + 用户任务号，变更项为完成数量和任务状态。
+
+### 3.6 批量数量导入
+
+- 数量录入 OCR 点击“应用到数据库”时，服务器记录 `app_meta.qty_batch_import_date`。
+- 若产品历史有数量、本次日期未录入、且不在截图识别结果中，统一弹窗询问：确认截图未截全还是数量确实为 0。
+  - 确定：写入数量 `0` 和当天 `product_qty_log`。
+  - 取消：本次不写，提示手动到图纸/图纸管理/数量管理修改。
+- 数量管理弹窗可按指定日期新增或覆盖数量，数量允许填 `0`；写入后同步更新当前数量。
+- 批量识别点击“应用到数据库”后不再逐条记录“录入/修改每日数量”，统一写一条“批量录入数量”；单独操作数量仍逐条记录。
+- 连续两天已写入 0 的产品不再重复追问；重新录入非 0 后恢复追问逻辑。
+
+### 3.7 技术板块
+
+- PC 主导航在“线束”后新增“技术”，内部三个页签：项目管理、技术确认、技术通知。
+- 有账号的办公室人员可增删改；未登录只读，所有写按钮禁用。
+- 技术确认字段：日期、名字、简要描述、具体细节、我方验证及回复、状态（`待验证 / 已回复 / 已关闭`）。
+- 技术通知字段：日期、名字、产品、描述、具体细节；产品必须从产品库多选，不设状态。
+- 富文本字段可直接粘贴图片，图片以 Base64 内嵌并随记录保存，不提供独立附件管理界面。
+- 数据表：`tech_confirm`、`tech_notice`、`tech_project`、`tech_project_item`、`tech_project_progress`、`tech_project_issue`、`tech_project_plan`、`tech_project_plan_log`。
+- 项目管理按项目展示进度、工作项、问题、计划；左侧项目列表按优先级排序。
+- 项目列表新增可折叠分类：「已完成」（状态完成或进度 100%）与「折叠」（超过两个月没有动态，或手动归类），默认收起，点击分组头可展开/收起并显示该类数量。
+- 右键项目可“归类到折叠 / 移出折叠”；状态保存在 `tech_project.fold_state`（0 自动、1 手动折叠、2 手动移出），手动移出覆盖自动归类，且不刷新 `updated_at`。写入走 `tech_write` + `set_project_fold`。
+- 技术页二级页签与三级页签统一使用工程 QSS：选中淡蓝底 + 底部蓝线，取消原绿色下划线局部样式。
+- 计划节点支持完成打勾和推迟；推迟原因必填，当前节点及后续未完成节点整体顺延，已完成节点不变。
+- 关于页运行设置新增“技术计划提醒”，默认关闭；到点检查到期/逾期计划节点和项目问题，有事项时右下角提醒。
+- 第一阶段只做 PC 端；网页端后续做只读展示。
+
+### 3.8 下线任务智能分配
+
+- 每台机器的「线径(截面)」范围规则只允许一条；保存时自动合并到该机器已有范围规则，编辑其它规则为线径时替换旧范围规则。
+- 「任务与派工」的型号筛选只显示派工中计划下已有任务的型号，未派工或历史计划型号不进入列表；切换计划时同步刷新。
+- 点击「智能分配」时，弹窗可勾选本次参与分配的机台和派单规则字段；规则字段为线径(截面)、端子、防水栓(压前作业)、颜色、材质，默认全部勾选。
+- 取消勾选的规则字段或目标机台，对应规则本次不参与匹配；命中这类规则的明细改为按线材归组和各机台任务量，分配到已勾选机台。
+- 线径字段取消勾选时，所有已勾选机台都作为候选；线径字段保持勾选但没有规则覆盖的明细，仍归「其他」人工/手动下线。
+- 多计划预览请求 `plan_preview_dispatch` 携带 `ruleFields`；老请求不带该参数时按全部字段处理。
+- 左下角统计区分正式派工任务与待确认预览；没有正式派工任务时不再把预览数量写成“任务数量”，预览条数/机台分布只按当前计划、型号、机台、状态筛选计算。
+- 「任务与派工」页只展示和统计 `dispatching=1` 的派工中计划任务；计划下拉默认项为“全部派工中计划”，历史/已完成计划的任务只在「历史计划」页查看。
 
 ---
 
-## 5. 跨端通信接口速查表
+## 4. HTTP 服务
 
-| 调用方 | 接口 | 目的 |
-|---|---|---|
-| 浏览器 | `GET /` | 只读查询网页 |
-| 浏览器 | `GET /drawing?id=N` | 图纸预览 |
-| 手机 APP | `/api/sync/*` 全部 | 离线同步产品/图纸/数量日志 |
-| 手机 APP | `/api/update/android/info` + `/api/update/android/package` | 检查并下载 APK 更新（免登录） |
-| PC 客户端（局域网） | `/api/auth/login` → `/api/write` | 写数据（增删改） |
-| 下线机（AutoIt） | `/api/device/auth` → `/api/data` 读 `/api/write` 写 | 取任务 → 执行 → 回写 |
-| **下线机（AutoIt）** | **`/api/update/device/info` + `/api/update/device/package`** | **检查并下载 exe 更新（免登录，b18+）** |
-| 所有端 | `/api/update/info` / `/api/update/upload` | 服务器主机分发安装包（PC 设置页） |
+服务实现：`ND_DrawingManagement_PC/server/lanhttpserver.cpp`。
+
+### 4.1 浏览器只读
+
+- `GET /`：内嵌查询网页。
+- `GET /drawing?id=N`：图纸预览。
+- `POST /api/stock`：库存页数据，返回 `batch_date` 和每条记录的 `latest_qty_date`。
+- 网页「关于 / 客户端下载」展示 PC、Android、下线机设备端版本与下载入口。
+
+### 4.2 PC 客户端
+
+- `POST /api/auth/login`：登录并返回 token/角色。
+- `POST /api/data`：只读查询 action 分发，例如 `list_op_logs`、`list_missing_qty_products`、`tech_query`。
+- `POST /api/write`：写操作 action 分发，必须带有效 token；技术板块统一使用 `tech_write` + `kind`。
+
+### 4.3 手机端离线同步
+
+- `/api/sync/schema`、`/api/sync/meta`
+- `/api/sync/products`、`/api/sync/drawings`、`/api/sync/qty_logs`
+- `/api/sync/categories`、`/api/sync/fields`
+- `/api/sync/file?path=相对路径`
+
+### 4.4 设备端
+
+- `POST /api/device/auth`：`machineNo + deviceKey` 鉴权。
+- `POST /api/data`：action=`cut_query`，what=`tasks`。
+- `POST /api/write`：op=`start_task` / `confirm_task` / `log_print` / `device_log`。
+- 检查更新：
+  - `GET /api/update/device/info?arch=x86`
+  - `GET /api/update/device/package?arch=x86`
+
+### 4.5 三端更新
+
+- `POST /api/update/info`、`POST /api/update/upload`
+- `GET /api/update/package`、`GET /api/update/android/info`、`GET /api/update/android/package`
+- 版本元数据 `changelog` 保存该端更新日志，留空自动沿用同类型上一版本的日志；PC / Android / Device 各自独立。
+- PC 与网页端共用同一安装包，但日志分开填写：`changelog` 为 PC 端日志，`changelog_web` 为网页端日志；上传完成用户日志也分别记录两类内容。
+- PC 版本查询接口返回 `changelog` / `changelog_web`；网页端「关于」页左侧为平台介绍/下载卡片，右侧按 PC、网页、手机、下线机设备四栏展示更新日期（`uploaded_at`）和更新日志。
+- 设备端只保留 x86 最新包；历史按 `build_stamp` 识别同日重编。
 
 ---
 
-## 6. 待处理 TODO（发现就写这里，其他 AI 共享）
+## 5. 网页库存显示规则
 
-1. **[ ] 入库数量 / 出库数量 在 UI 上的展示位置**：`product_qty_log` 已有表、手机端库存页在用，但 PC 主界面列表里还没加数量列。主界面"补充信息" Dialog 里也没有单独展示数量变化。
-2. **[ ] 下线机端 AutoIt 里 `cut_machine` 与 `cut_task` 的映射逻辑**：CutDevice.au3 当前实现是读任务 → 执行 → 回写，`cut_rule` / `cut_device_state` 两张表的写入条件和触发时机需要确认（是执行前 heartbeat、还是执行后 finish 写？还是两者都写？）。
-3. **[ ] 手机端增量同步 `since` 参数的边界**：如果服务器把记录删掉了（delete），`GET /api/sync/products?since=...` 不会通知手机端这条记录已删除。需评估是否在同步接口里加"软删除"或"删除列表"。
-4. **[ ] OCR 识别速度**：当前每次识别都要启动 PaddleOCR-json.exe（加载模型约 3-4 秒）。是否需要改成启动时常驻？（影响：exe 常驻内存约 300MB；好处：后续识别秒级）。
-5. **[ ] 版本检查弹窗的触发时机**：当前是手动点「检查更新」按钮，没做启动时自动检查。PC 端 `updatedialog.cpp` 已写好，缺主界面启动流程里的触发逻辑。
-6. **[x] 数据表 `cut_print_log` 的写入完整性**：设备端 `Api.au3` 已使用 `op=log_print`，字段 `taskId/machineId/operator/labelNo/copies/result` 与服务端 `cutLogPrint()` 和 `cut_print_log` 表字段一致；保留本条作为回归检查项。
-7. **[x] 下线机 AutoIt 更新覆盖的批处理 `timeout` 命令**：b28 已改为 `ping 127.0.0.1 -n 2 >nul`，兼容 WinXP；同时修复批包里 `!VAR!` 未开启延迟展开导致替换失败的问题，改用 `%VAR%`，并按 `@AutoItExe` 实际文件名替换。
-8. **[ ] 设备端主界面列宽二次调整**：用户要求加宽序号/批次/原表序号/回路/截面/颜色/数量/左右端子/状态/操作员，并把「左压前」「右压前」改为当前宽度的 1/3。当前 `_CreateTaskList()` 仍用权重 `[30,180,80,40,60,70,40,40,60,220,220,90,90,30,30,70,80]`，尚未执行。
+- 库存接口返回批量导入日期 `batch_date` 和每条产品最新数量日期 `latest_qty_date`。
+- `latest_qty_date < batch_date` 且数量非 `0`：视为陈旧数量。
+  - 数量显示为 `78（4天前）`。
+  - 行样式 `row-stale`：紫色系，与低库存红色区分。
+  - 排序进入报警区最前。
+- 最新数量为 `0` 时不再显示紫色陈旧提示，仍按最小/最大预警规则显示红/黄/绿/白。
+- 排序优先级：陈旧（紫）→ 低于下限（红）→ 高于上限（黄）→ 安全区间（绿）→ 未设预警（白）。
 
 ---
 
-## 7. 关键文件索引
+## 6. 设备端现状
+
+### 6.1 主界面与交互
+
+- 右侧常驻浮窗：`430 × 770`，右下角，`WS_POPUP + TOPMOST + TOOLWINDOW`。
+- 主窗口：自绘标签按钮 + 原生 ListView，AdLib 轮询选中行刷新详情。
+- 按钮：上一条、下一条、开始/打印、已完成、最小化、重新填数、管理员登录、下线软件、自动操作。
+- 回车触发开始/打印；ESC 中断自动化。
+- 自动化执行时屏幕中央显示半透明黑色提示窗：
+  - “自动化运行中，请勿操作鼠标和键盘。”
+  - “按ESC退出本次自动化”
+  - 置顶但不抢焦点，鼠标穿透，不影响下层软件自动点击。
+
+### 6.2 自更新
+
+- 点击“检查更新”后校验 HTTP 200、文件大小和 PE 头 `MZ`；提示框显示服务器返回的 `changelog` 更新内容。
+- 用 `build_stamp` 与当前 exe 修改时间比较，可识别同一天重编的新包。
+- Win10/Win7 使用 PowerShell `runas` 提权：结束旧 PID → 重试覆盖 → 启动新版本 → 写日志。
+- XP 使用 cmd 兜底：`taskkill` + 重试复制 + 日志。
+
+### 6.3 标签打印
+
+- 打印机：Deli DL-720C，TSPL，40mm × 100mm，203dpi（8 dots/mm），GAP 2mm。
+- 标签 12 行表格 + 底部大空框；中间空白行必须保持中心 `y=400`。
+- 字体最小 24 号；线号值优先 32，放不下用 24，不再降到 16/12。
+- 标题：已改为“截面”“机台”。
+- 第 1~6 行压缩为 `42/42/43/43/43/43`，匀出高度给左/右端子。
+- 左/右端子行高 `52`，端子值最多两行 24 号字居中。
+- 上半区总高度仍为 `360`，空白行仍为 `368..432`，中心 `400`。
+- RAW 打印主链路通过 Win32 `OpenPrinterW / StartDocPrinterW / WritePrinter`；fallback 写 `.prn` + PowerShell C# P/Invoke。
+
+---
+
+## 7. 架构红线
+
+1. **服务器主机是唯一写入点**：PC 客户端和设备端都通过 `/api/write` 写，不直接操作 SQLite。
+2. **数据库路径**以 `defaultStorageRoot()` 为准，默认 `E:/HouYawei/0000图纸/数据库/nd_drawings.db`，不要再写“exe 同级 data”。
+3. **所有提示窗**必须使用 `NdMessageBox`；不得新增 `QMessageBox`。
+4. **勾选框**优先 `NdCheckBox`。
+5. **启动期禁止同步网络请求**：首帧前不要 ping / fieldConfigs / searchProducts；初始化加载放到 `MainWindow::showEvent()` 后的 `startInitialLoad()`。
+6. **操作日志 detail 必须是 JSON 数组**，否则详情显示“无字段变化”。
+7. **PC 安装包只维护 64 位**；设备端只维护 x86 一套包。
+8. **设备端包必须按当天日期重新生成版本号**：`下线机设备yyyyMMdd-x86.exe`。
+9. **标签空白行中心固定 `y=400`**；调整上半区行高时必须同步保持总高度。
+10. **Qt 端打印/查询页面不要使用同步 HTTP 阻塞首帧**；离线直接显示未连接提示。
+11. **首次启动默认客户端**：未配置角色或服务器工作路径不可用时先弹出角色选择；数据库初始化失败允许重新选择角色，不再直接退出。
+
+---
+
+## 8. 当前已知限制
+
+- 历史操作日志中未保存旧机台/型号快照的记录，无法补成完整“从 X 到 Y”。
+- 原生 ListView 不支持真正单元格换行，设备端靠加宽列和底部完整详情区规避。
+- 手机端增量同步目前没有“已删除记录”通知机制。
+- OCR 每次仍启动独立 PaddleOCR-json 进程，未做常驻优化。
+- 设备端 win10 自动化依赖第三方软件控件实例和坐标，现场变更布局后需重新校准坐标。
+
+---
+
+## 9. 近期变更记录
+
+> 只保留近期关键记录；历史细节请查 git 或 IDE History。以下按端和变更主题记录，不再使用内部版本简称。
+
+### 9.1 设备端
+
+| 变更主题 | 简述 |
+|---|---|
+| 端子两行显示 | 左/右端子值支持两行 24 号字；从上 6 行匀高度，空白行中心不变。 |
+| 自动化提示窗 | 自动化运行时居中半透明黑窗提示，支持 ESC 中断，鼠标穿透。 |
+| 自更新覆盖 | 检查更新改为提权覆盖、强杀旧进程、重试复制、启动新版本；校验 HTTP 200、文件大小、PE 头、build_stamp。 |
+| 标签字号与列宽 | 标签标题改“截面/机台”；字体最小 24；线号窄格加宽；型号不再降级或截断。 |
+| 按线径分捆打印 | ≤1.0 每捆 50，>1.0 每捆 25。 |
+| 早期设备端改动 | 设备 UI、坐标校准、打印、派工、日志、异常处理等历史改动。 |
+
+### 9.2 PC 端
+
+| 变更主题 | 简述 |
+|---|---|
+| 版本更新日志链路 | 版本管理页改为卡片式布局；PC 安装包可分填 PC 端/网页端日志，留空沿用上次；上传写入用户日志；网页端关于页左右分栏展示 PC/网页/手机/设备四端更新日期与日志。 |
+| 启动自动登录 | 有保存账号密码时启动时静默登录；失败静默回退，主动退出会清除凭据。 |
+| 项目列表折叠分类 | 已完成与超过两个月未更新的项目归入“折叠”；右键可手动归类/移出，状态持久化且手动移出覆盖自动归类。 |
+| 技术页页签风格 | 技术页二级、三级页签改为工程统一 QSS，选中项为淡蓝底 + 底部蓝线。 |
+| 派工中任务统计 | 「任务与派工」页左下角只统计派工中计划的任务；计划下拉改为“全部派工中计划”，历史/已完成计划任务不再混入数量。 |
+| 连接日志与状态栏 | 用户日志/状态栏直接显示手机 IP 已同步、客户端 IP 与登录用户名、网页端 IP；每日同类连接日志保留一条并刷新为最新信息。 |
+| 派工统计与规则日志 | 派单规则日志显示目标机台；无正式派工任务时不再把预览数量写成“任务数量”，预览统计只按当前筛选计算。 |
+| 下线任务派单规则 | 每台机器线径范围规则唯一；型号筛选只列已派工型号；智能分配弹窗新增规则字段勾选，取消勾选的字段/机台不参与本次匹配，相关明细按线材和任务量均衡分配。 |
+| 技术板块 | 新增项目管理、技术确认、技术通知；支持粘贴图片、产品库多选、项目进度/问题/计划/工作项、计划推迟与每日提醒。 |
+| 用户日志增量 | 新增手机登录/同步、客户机、下线机、网页端连接日志，每类每天一条；批量识别数量改为单条汇总日志，单独数量操作保持逐条记录。 |
+| 数量管理手动新增 | 可按指定日期新增或覆盖数量（含 0），并同步当前数量；网页最新数量为 0 时不再按陈旧提示，非 0 旧数量仍显示紫色。 |
+| 新电脑首次启动 | 未配置角色或服务器工作路径不可用时先进入角色选择；数据库初始化失败可重新选择客户端和服务器地址。 |
+| 关于页运行设置与设备端信息 | 运行设置三个勾选框统一为对勾样式；关于页补充设备端功能与 AutoIt 技术信息，网页客户端下载新增设备端入口。 |
+| 下线任务完成/报产日志 | 改为真实型号 + 用户任务号，详情显示完成数量和状态变化。 |
+| 连续写 0 免追问 | 连续两天写 0 的产品不再按“当天未录入”弹窗追问。 |
+| 网页库存陈旧样式 | 陈旧数据置顶并改紫色，排序优先级更新。 |
+| 任务改派与数量导入 | 任务改派日志显示机台从旧到新；批量数量导入记录日期并询问未识别产品是否写 0；网页库存显示陈旧天数。 |
+| 免登录页离线处理 | 线束/工具免登录页离线时不再发同步 HTTP；工具页去掉重复加载。 |
+| 启动闪屏修复 | 修复错误服务器 IP 时启动前 ping、构造期 HTTP 和样式时机导致的半初始化闪屏。 |
+| 生产计划序号 | ID 显示连续序号，真实 ID 存 UserRole。 |
+| 任务排序 | 已派工任务列表按截面数值升序排序。 |
+| 材料归组回退 | 材料归组键恢复“截面+颜色”，保留少换线策略。 |
+| 离线点击崩溃修复 | 启动加载延后，ping 3 秒快速失败。 |
+
+---
+
+## 10. 关键文件索引
 
 | 模块 | 路径 |
 |---|---|
-| 构建 | `ND_DrawingManagement_PC/CMakeLists.txt` |
-| 主窗口（页面栈、导航、HTTP 服务启动） | `ND_DrawingManagement_PC/ui/mainwindow.cpp/h` |
-| 录入页（OCR、粘贴、保存） | `ND_DrawingManagement_PC/ui/entrydialog.cpp/h` |
-| 管理页 | `ND_DrawingManagement_PC/ui/managepage.cpp/h` |
-| 设置页 | `ND_DrawingManagement_PC/ui/settingsdialog.cpp/h` |
-| 工具页（含每日数量录入提醒、每日更新通知的设置项） | `ND_DrawingManagement_PC/ui/toolspage.cpp/h` |
-| 右下角通知窗（数据录入通知 / 更新通知共用） | `ND_DrawingManagement_PC/ui/dataentrynotify.cpp/h` |
-| 模具端子录入 | `ND_DrawingManagement_PC/ui/moldterminalpage.cpp/h` |
-| 模具端子查询 | `ND_DrawingManagement_PC/ui/moldquerypage.cpp/h` |
-| 下线任务 | `ND_DrawingManagement_PC/ui/cuttaskpage.cpp/h` |
-| 数据库（表定义 + CRUD + 迁移） | `ND_DrawingManagement_PC/db/databasemanager.cpp/h` |
-| HTTP 服务器（所有接口路由） | `ND_DrawingManagement_PC/server/lanhttpserver.cpp/h` |
-| 统一提示窗 | `ND_DrawingManagement_PC/ui/ndmessagebox.cpp/h` |
-| 登录遮罩 | `ND_DrawingManagement_PC/ui/overlaymask.cpp/h` |
-| OCR 图片拖入框 | `ND_DrawingManagement_PC/ui/ocrimagedrop.cpp/h` |
-| 下线机 AutoIt 主程序 | `ND_DrawingManagement_Device/CutDevice.au3` |
-| 下线机 HTTP 接口封装 | `ND_DrawingManagement_Device/Api.au3` |
-| 下线机配置 | `ND_DrawingManagement_Device/config.ini` |
-| 手机端主 Activity / 同步逻辑 | `ND_DrawingManagement_Android/app/src/main/java/.../MainActivity.kt` |
-
----
-
-## 8. 目录结构速览
-
-```
-ND_DrawingManagement/
-├── ND_DrawingManagement_PC/         # Qt 桌面主程序（权威数据源）
-│   ├── CMakeLists.txt
-│   ├── main.cpp
-│   ├── db/
-│   │   └── databasemanager.cpp       # 20 张表定义 + 迁移 + CRUD
-│   ├── server/
-│   │   └── lanhttpserver.cpp         # 所有 HTTP 路由
-│   ├── ui/                           # 全部页面/窗口
-│   ├── model/                        # Product / Drawing / FieldConfig / 等
-│   ├── resources/                    # 图标 QRC（logo.ico 等）
-│   ├── data/                         # 运行时数据库目录
-│   └── build/                        # 本工程的构建输出（独立）
-│
-├── ND_DrawingManagement_Android/     # Kotlin 手机端
-│   └── app/src/main/...
-│
-├── ND_DrawingManagement_Device/      # AutoIt 下线机
-│   ├── CutDevice.au3                 # 主程序（UI + 任务循环）
-│   ├── Api.au3                       # HTTP 接口封装
-│   ├── Config.au3                    # config.ini 读写
-│   ├── Print.au3                     # DL-720C 标签打印
-│   ├── Http.au3 / Json.au3           # 基础库
-│   └── config.ini                    # 运行时配置（server / machineNo / deviceKey ...）
-│
-├── ocr/                              # 离线 OCR 引擎（运行时放置）
-│   └── PaddleOCR-json/
-│
-├── docs/
-│   └── PLATFORM.md                   # ← 就是本文件，后续 AI 所有改动都先读这里
-│
-└── build/                            # 旧版残留，忽略
-```
-
----
-
-## 9. 全平台打包编译规范 & 版本号规则
-
-### 9.1 版本号统一格式
-
-| 端 | 格式 | 示例 | 设置位置 |
-|---|---|---|---|
-| PC 端 | 语义化 `major.minor.patch` | `1.0.0` | `app_meta` 表 `version` 字段 |
-| 手机 APK | `yyyy-MM-dd`（文件名或修改时间） | `2026-11-09` | APK 文件名 `ND_DrawingManagement_v1.0_2026-11-09.apk` |
-| 下线机 Device | `yyyyMMdd-bXX-x86` / `yyyyMMdd-bXX-x64` | `20261119-b36-x86`、`20261119-b36-x64` | `CutDevice.au3`：`$gAppVerBase = "20261119-b36"` + `$gAppArch = "x86"/"x64"` |
-
-**版本号更新时间**：每次有改动要打包发布时，按当天日期更新。同一天多次构建用递增的 `-b` 后缀区分。
-
-**设备端安装包文件名（b32 起）**：`下线机设备<yyyyMMdd-bXX>-x86.exe` / `下线机设备<yyyyMMdd-bXX>-x64.exe`。由 `build_device.ps1` 生成；PC 本地安装、客户端上传、服务端接收统一走 `UpdateManager::isDevicePackageName()`（以 `-x86.exe` / `-x64.exe` 结尾，同时兼容旧 `CutDevice_*_x86.exe`）。版本号直接从文件名正则解析，必须带位数后缀，避免设备端把不同架构当成同一版本。`build_device.ps1` 必须保存为 **UTF-8 with BOM**，否则 Windows PowerShell 5.1 会把中文名读成 ANSI 乱码。
-
-### 9.2 打包命令
-
-**PC 端（Qt / CMake + Ninja）**：
-```powershell
-cd ND_DrawingManagement_PC\build
-cmake --build . --config Release
-# 输出：bin\ND_DrawingManagement_PC.exe + 所有 DLL
-# 打包成安装包：用 Qt Installer Framework 或手动 Copy-Item bin\* → 安装包目录
-```
-
-**下线机 Device（AutoIt 3，32/64 位一起出包）**：
-```powershell
-# 一条命令完成：Au3Check + 分别调用 Aut2exe.exe(x86) / Aut2exe_x64.exe(x64)
-# 统一图标：ND_DrawingManagement_PC/logo.ico；禁用 UPX 用 /nopack（不是 /packexe）
-powershell -ExecutionPolicy Bypass -File `
-  "E:\HouYawei\01.QTProject\ND_DrawingManagement\ND_DrawingManagement_Device\build_device.ps1"
-# 输出：CutDevice_yyyyMMdd-bXX-x86.exe / CutDevice_yyyyMMdd-bXX-x64.exe
-```
-
-**手机端（Android Studio / Gradle）**：
-```bash
-cd ND_DrawingManagement_Android
-./gradlew assembleDebug   # 或 assembleRelease
-# 输出：app/build/outputs/apk/debug/ND_DrawingManagement.apk
-```
-
-### 9.3 版本发布流程（三端统一）
-
-1. 修改代码 → 更新版本号（按 9.1 格式）
-2. 本地编译打包 → 测试
-3. PC 端启动 HTTP 服务器（`ND_DrawingManagement_PC.exe`）
-4. PC 设置页 → 版本管理 Tab → 选择对应安装包 → **上传**（下线机需分别上传 32 位、64 位）
-5. 安装包会被存到服务器工作路径 `安装包/` 目录；PC/手机各一份，下线机按位数各一份，旧版自动替换
-6. 客户端（手机/下线机）在同一局域网内点「检查更新」即可下载覆盖；下线机按自身位数取对应包
-
-### 9.4 AutoIt 端已知限制
-
-| 问题 | 原因 | 解决方案 |
-|---|---|---|
-| `Au3Check: For Each Next` 语法错 | AutoIt 数组不支持 For Each | 用 `For $i = 0 To UBound($arr) - 1` |
-| `Aut2exe` 静默失败不生成 exe | `/packexe` 是无效参数；32/64 位需要不同编译器 | 用 `/nopack` 禁用 UPX；x86 用 `Aut2exe.exe`，x64 用 `Aut2exe_x64.exe`（见 `build_device.ps1`） |
-| 运行时 `Variable must be of type Object` | .NET COM（如 DataGridView）在 AutoIt STA 下属性赋值失败 | 放弃 .NET COM，改用原生控件 |
-| `timeout.exe` 不存在 | Win7 及更早系统无此命令 | 用 `ping 127.0.0.1 -n 2 >nul` 替代（b19 修复） |
-| ListView 单元格不换行 / 表头截断 | 原生 ListView 单元格不支持真正换行，列多时省略号无法彻底消除 | 当前用 1×36 ImageList 模拟行高 + 底部完整详情区；仍需按用户要求二次调列宽（见 TODO 8） |
-| 点击行不刷新详情 | Tab 嵌套控件 WM_NOTIFY 收不到 | 用 `AdLibRegister("_PollSelection", 50)` 轮询 |
-| `StartDocPrinterW` 返回 0 且 `GetLastError=124` | 第 2 个参数是 **Level（1/2）**，不是结构字节数 | 传 `1`（DOC_INFO_1）或 `2`（DOC_INFO_2），见 9.5 |
-
-### 9.5 下线机标签打印（Print.au3）
-
-**打印机**：Deli DL-720C（TSC/TSPL 指令集，203dpi → 8 dots/mm），USB001 本地端口，**未共享**。
-
-**打印路径（b24 起）**：
-
-1. `OpenPrinterW` —— 句柄必须用 `DllStructCreate("ptr")` 接（AutoIt 的 `ptr*` ByRef 无效）
-2. `StartDocPrinterW(h, 1, DOC_INFO_1)` —— **Level 传 1**；结构为 `ptr;ptr;ptr`（pDocName / pOutputFile=NULL / pDatatype="RAW"）。代码依次尝试 `Level1+RAW → Level1+NULL → Level2+RAW`，任一成功即进入 WritePrinter
-3. `StartPagePrinter` → `WritePrinter` → `EndPagePrinter` → `EndDocPrinter` → `ClosePrinter`
-4. 任一步失败 → fallback：写 `%TEMP%\cut_rawprint.ps1`（C# P/Invoke，同样 Level=1），用 `powershell -File` 执行，**输出写日志**（`OK 1092` 表示成功写入 1092 字节）
-
-> 注意：`cmd print /d:\\localhost\打印机名` 要求打印机已共享，本地 USB 打印机不可用；`copy /b file.prn USB001:` 在 Windows 上不支持（返回码 1）。
-
-**标签版式（b27 起）**：`SIZE 40mm × 100mm`，12 行表格 + 底部大空框，与 Excel `标签40_100` 表一致。
-**空行中心必须落在 y=400（纸张正中折叠线）**——纸张对折后空白区绕线贴合。
-
-```
-┌─────────────────────────┐  ← 外框 BOX 8,8,312,792,2
-│ 型号：  ND-HY-FT-F008…   │  行0  8..53   （上半区行高 45）
-│ 序号 │ 68 │ 机台号 │ 0   │  行1  53..98
-│ 材质 │ …  │ 数量   │ …   │  行2  98..143
-│ 截面积│ …  │ 颜色   │ …   │  行3  143..188
-│ 线号 │ …  │ 长度   │ …   │  行4  188..233
-│ 左剥皮│ …  │ 右剥皮 │ …   │  行5  233..278
-│ 左端子 │ …（跨列）        │  行6  278..323
-│ 右端子 │ …（跨列）        │  行7  323..368
-├─────────────────────────┤
-│        （空行）           │  行8  368..432，**中心 400 = 纸张正中**
-├─────────────────────────┤
-│ 左压前 │ …（跨列）        │  行9  432..484（下半区行高 52）
-│ 右压前 │ …（跨列）        │  行10 484..536
-│ 批次号：│ …（跨列）        │  行11 536..588
-├─────────────────────────┤
-│      （底部大空框）        │  588..792（约 25mm 高）
-└─────────────────────────┘
-```
-
-- 行位置由 `$aTop[12]` / `$aH[12]` 两张表驱动（不再用统一行高），改高度只需改这两张表
-- 上半区 8 行 × 45 = 360（8→368）；空行 64（368→432，中心 400）；下半区 3 行 × 52（432→588）
-- 行 8 为**空行**（折叠区），只有横线、不画竖线、无文字
-- 底部大空框由外框延伸到 `y=792`，内部无分隔线
-- 列边界：`L=8, A=88, B=176, C=256, R=312`（A/B/C/D 列宽 80/88/80/56）
-- `_TsplCell()` 自动按宽度选字体：`TSS24.BF2 → TSS16.BF2 → TSS12.BF2`，仍超宽则截断尾部
-- 估算宽度：汉字 = 字号，ASCII = 字号/2（`_TextWidthPx`）
-- 长标签（"左压前作业"）拆两行居中（`_TsplCellTwoLine`）
-
----
-
-## 10. 变更记录（Changelog）
-
-> 对话里每轮改动都要追加到这里，按版本倒序。版本号规则见 9.1。
-
-### 10.1 下线机设备端（ND_DrawingManagement_Device/）
-
-| 版本 | 改动 |
-|---|---|
-| **b36** | **修正数量张次显示**：标签「数量」格由 `1./2` 改为 `1/2`（`_TsplCell(..., $iCurrent & '/' & $iTotal)`），去掉多余的小数点 |
-| **b35** | **数量显示与整条完成**：详情/浮窗「数量」只显示总数（`2/2` → `2`）；「开始打印」一次按数量自动出 N 张（`1/N`…`N/N`）；点「已完成」改为**整条任务一次完成**——`_ApiConfirm()` 新增 `qty` 参数传剩余数量，服务端 `confirm_task` 支持 `qty`（`nextDone=min(total,done+qty)`），成功后 `_MoveNextPending()` 自动跳到下一条任务，不再按数量分批确认 |
-| **b34** | **按数量分张打印**：`_PrintTaskLabel()` 改为 `For $i = 1 To 数量` 逐张打印，每张内容里「数量」显示 `i/N`（数量=2 → 第一张 1/2、第二张 2/2），每张 `PRINT 1,1` 只出一份；`_BuildLabel()` 新增第 4 参数 `$iCopies`（-1 = 用配置 `$gCopies`）；每张打印成功单独上报 `cut_print_log`（`label_no=i/N`, `copies=1`）并写日志「第 i/N 张打印完成」 |
-| **b33** | **服务器通讯失败友好提示**：注册 `ObjEvent("AutoIt.Error", "_ComErrorHandler")`，WinHttp 连不上服务器时不再弹 AutoIt 原生「The requested action with this object has failed」；`Http.au3` 每个 COM 调用（Open/Send/ResponseText/Stream）补 `@error` 检查并返回明确错误码；新增 `_ShowServerError()`，启动刷新、手动刷新、检查更新失败都弹中文提示（含服务器地址与排查项） |
-| **b32** | **中文包名与派单「其他」**：AutoIt 改出 `下线机设备20261119-b32-x86/x64.exe`；PC 端本地安装/客户端上传/服务端接收统一 `isDevicePackageName()` 校验（含 `-`/`_` 两种后缀），清理旧包用多 glob；设置页过滤与提示同步。配置与 log 迁到 `D:\ND_DrawingManagement_Device`（D 盘不可用时回退程序目录，旧 config.ini 自动迁移）；设备端更新批处理改按 PID 等待自身退出、去掉 `chcp 65001` 避免中文路径乱码。派单规则目标机台新增「其他」（人工/手动），端子/防水栓/材质含「屏蔽」自动归「其他」 |
-| **b31** | **彻底修复白底**：删除原生 `GUICtrlCreateTab`，改为三个自绘按钮 + 单个 ListView（任务列表按 `$gCurTab` 重填），避免 Tab 客户区强制白底；任务号权重 150→110，型号 90→140；生成 b31 x86/x64 两个安装包 |
-| **b30** | **设备端术语与表格**：主界面「批次」改为「型号」并新增「批次号」列，移除左端子/右端子列（仍在详情区显示）；原生白色表头改为自绘深色 Label，Tab 背景统一深色；浮窗「批次:」改为「型号:」并新增「批次号:」；底部详情同步改为型号/批次号 |
-| **b29** | **界面精简**：浮窗底部按钮由「托盘」改为「最小化」；状态筛选从下拉改为 4 个按钮（全部/待生产/进行中/已完成），去掉设备端用不到的「待派工」「已作废」；右下版本号字号放大并提亮；设置页设备密钥改为 `ND-M1`~`ND-M5` 下拉，隐藏测试打印用的「份数」并固定为 1，移除「系统已安装打印机」列表（打印机下拉已包含） |
-| **b28** | **32/64 位版本与检查更新**：`$gAppVerBase="20261119-b28"` + `$gAppArch`，标题显示完整 `yyyyMMdd-bXX-x86/x64`；版本号/检查更新移到主界面右下角（设备设置左边）；恢复状态下拉筛选（全部/待生产/进行中/已完成/已作废）并作用于三个 Tab 列表；`/api/update/device/info?arch=` 与 `/package?arch=` 按位数取包；更新批处理改 `ping` 延时、修复 `!VAR!` 延迟展开和 exe 文件名替换 |
-| **b27** | **空行居中对齐折叠线**：改为 `$aTop/$aH` 行位置表驱动——上半区 8 行 × 45（8→368），空行 64（368→432，**中心 400 = 纸张正中**），下半区 3 行 × 52（432→588），底部大框 588→792。解决"空行偏下、折叠后绕线贴不齐" |
-| **b26** | 标签表格：右端子与左压前作业之间加**空行**；批次号下方加**底部大空框**；行高统一 52 |
-| **b25** | 标签版式重写：自由排版 → **带边框表格**（`BOX` 外框 + `BAR` 分隔线），严格对齐 Excel `标签40_100` 第二张表；`_TsplCell` 自动降字号（24/16/12）居中；长标签拆两行 |
-| **b24** | **打印终于成功**：`StartDocPrinterW` 第 2 参数是 **Level**（传 1），此前误传结构大小 20 → `GetLastError=124`；fallback 改为生成 `%TEMP%\cut_rawprint.ps1`（C# P/Invoke）执行，规避引号嵌套崩溃 |
-| **b23** | 删除 PowerShell 引号嵌套（曾导致弹窗崩溃）；fallback 简化。**失败** |
-| **b22** | 尝试 8 种 datatype×dwMode 组合 + 三层 fallback。**失败** |
-| **b21** | `StartDocPrinterW` 加 SetLastError 诊断；引入 PowerShell fallback。**失败** |
-| **b20** | `OpenPrinterW` 句柄必须用 `DllStructCreate("ptr")` 接收（AutoIt `ptr*` ByRef 恒为 0）；打印机输入框改 **ComboBox**，打开设置页自动 WMI 枚举；新增「刷新列表」 |
-| **b19** | 设备设置页新增**打印机信息区**（配置名 / 默认打印机 / 已装打印机列表 / 测试打印按钮）；`Print.au3` 重写（DOCINFOW 补全、默认打印机回退、全流程日志 `logs/client-YYYYMMDD.log`） |
-| **b18** | 主界面显示版本号 + 「检查更新」按钮（`_DoCheckUpdate`：查 `/api/update/device/info` → 下载 → cmd 批处理覆盖重启）；`Http.au3` 新增 `_HttpGet` / `_HttpGetBinary` |
-| **b17** | **修点击行不刷新详情**：`_GUICtrlListView_GetSelectedIndices` 第 2 参数从 `False` 改 **`True`**（False 返回字符串，`IsArray` 永远为假 → 直接 return） |
-| **b16** | 改用 `AdLibRegister("_PollSelection", 50)` 轮询当前 Tab 的 ListView 选中项 |
-| **b15** | 尝试 `GUIOnEventMode=1` + 主循环轮询。**失败**（破坏阻塞式事件） |
-| **b14** | 列宽按权重 `[30,180,80,40,60,70,40,40,60,220,220,90,90,30,30,70,80]` 等比放大填满窗口；尝试 `WM_NOTIFY` 刷新详情。**失败** |
-| **b13** | 放弃 .NET DataGridView（COM 报 `Variable must be of type Object`），回归原生 ListView；17 列重排使总和 ≤ 可视宽度（无横向滚动）；字体 11 加粗 + 行高加大；列表文字改**纯白** |
-
-### 10.2 PC 端（ND_DrawingManagement_PC/）
-
-| 模块 / 文件 | 改动 |
-|---|---|
-| `db/databasemanager.cpp` | **派单修正**：① `cutComputeAssignments()` 的「材料组跟随」不再把「其他（人工/手动下线）」当作可跟随机台——同材料里只要有一条屏蔽件/人工件，之前会把整组正常线径明细一起拽到人工线；现改为仅跟随真实自动机台，`target=0` 或「其他」都重新按线径规则选机台，只有**无任何线径规则覆盖**时才归「其他」；② `cutSaveRule()` 新增去重校验：同 `field + match_type + match_value`（忽略大小写/首尾空格）+ 同 `target_machine` 视为重复，拒绝保存并提示「已存在相同规则 #id」 |
-| `ui/cuttaskpage.cpp` | **任务与派工修复**：① 状态筛选改为 全部/待生产/进行中/已完成（映射 `all/assigned/doing/done` → `status=1/2/3`）；② 修复双击「机台 / 状态」失效——委托此前错挂在第 10/13 列（右压前/完成），改为第 **11/14** 列；③ `fillRow()` 取状态误用 `rowData.at(15)`（操作员），改为 `at(14)`，并同步可编辑标志到第 14 列 |
-| `ui/toolspage.cpp` / `ui/toolspage.h` / `util/autostart.h` | 关于页「运行设置」新增**更新通知**：勾选框 + 每日检测时间 `QTimeEdit`（默认 09:00），配置键 `notify/updateEnabled`、`notify/updateTime`、`notify/updateLastStamp` |
-| `ui/mainwindow.cpp` / `ui/mainwindow.h` | 新增 `checkUpdateNotify()`（每分钟检查，刚跨过设定时刻才执行，按「日期+时刻」去重）与 `showUpdateNotify()`：查到服务器新版本时右下角弹「更新通知 · 服务器有新版本 vX，是否更新？」（确定/取消），确定后打开现成的 `UpdateDialog::checkForUpdate()` 下载安装；离线查询失败静默跳过 |
-| [cuttaskpage.cpp](file:///e:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/cuttaskpage.cpp) | 线束页 4 张表（批次/预览/任务/派单规则）文字与表头统一 **`#FFFFFF` 纯白**（QSS + `centeredItem()` 的 `setForeground`） |
-| [cuttaskpage.cpp](file:///e:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/cuttaskpage.cpp) | 任务与派工表：固定列宽总和 1275→1146，`minimumSectionSize` 100→60，Stretch 列 2→3（机台号 + 左/右压前作业），加 `setStretchLastSection(true)` → **非全屏也显示全** |
-| [settingsdialog.cpp](file:///e:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/settingsdialog.cpp) | 版本管理页新增**下线机 exe 上传**区块（选择/上传按钮，默认路径 `…\ND_DrawingManagement_Device`） |
-| [updatemanager.cpp](file:///e:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/server/updatemanager.cpp) | `PackageKind` 加 `Device`；版本号从 AutoIt 文件名提取日期；`checkUpdate` 支持 device |
-| [lanhttpserver.cpp](file:///e:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/server/lanhttpserver.cpp) | 新增免登录路由 `/api/update/device/info`、`/api/update/device/package` |
-| `ui/mainwindow.cpp` / `ui/toolspage.cpp` / `ui/settingsdialog.cpp` | 补全 `#darkMenuTabs` QSS（TabBar/Tab/StackedWidget 统一深色）并开启 `WA_StyledBackground`，修复工具页/设置页二级菜单右侧背景；已通过 CMake/Ninja 编译验证 |
-| `ND_DrawingManagement_Device/Api.au3` | 外部 AI 续改后写操作 op 统一为 `start_task` / `confirm_task` / `log_print`，`taskNo` / `batchNo` 为空时回退到 `id` / `batchName` |
-| `ui/settingsdialog.cpp` / `ui/settingsdialog.h` | 版本管理页拆成 PC / 手机 APK / 下线机 32 位 / 下线机 64 位四个上传区；分别查询和显示两种位数的服务器版本（PC 本体仍只构建 64 位） |
-| `server/updatemanager.*` / `server/lanhttpserver.*` | 新增 `PackageArch`；Device 元数据拆为 `update_device_x86.json` / `update_device_x64.json`，上传/查询/下载按位数隔离；PC 包 glob 收窄为 `ND_DrawingManagement_PC*.exe`，避免清理设备端 exe |
-| `ND_DrawingManagement_Device/build_device.ps1` | 统一读取版本、统一使用 `logo.ico`，分别调用 `Aut2exe.exe` / `Aut2exe_x64.exe` 生成 x86/x64 两个安装包（`/nopack` 禁用 UPX） |
-| `util/xlsreader.cpp` | **只解析 Workbook 流中的第一张 worksheet**（遇到第二张 `BOF dt=0x0010` 或第一张 `EOF` 即停），修复隐藏/模板 sheet 覆盖第一张表导致「批次号：样品」被读成 `006`；同时修正 SST 跨 CONTINUE 时标志字节未跳过的问题 |
-| `ui/cuttaskpage.cpp` | 标题区按「型号：」「批次号：」标签 + 同行右侧最近非空单元格解析；导入批次名称固定取表格型号（去掉改名弹窗）；全页术语统一：已导入线束 / 共 N 套线束 / 删除线束，表头为 线束ID、型号、批次号、来源文件、明细数、导入人、导入时间；任务表第三列「型号」+ 第四列「批次号」；预览机台分布按机台 ID 排序、其他最后 |
-| `db/databasemanager.cpp` | 物理表 `cut_batch` 改名 `cut_harness` 并保留旧库自动迁移；删除最后一套线束后重置 `cut_harness/cut_item/cut_task/cut_print_log` 的 `sqlite_sequence`，新导入 ID 从 1 开始 |
-| `server/updatemanager.*` / `server/lanhttpserver.cpp` / `ui/settingsdialog.cpp` / `build_device.ps1` | b32 统一设备端包名为 `下线机设备yyyyMMdd-bXX-x86/x64.exe`：三处校验合一为 `isDevicePackageName()`，清理旧包走多 glob，设置页过滤/提示同步；版本号从文件名解析（含位数后缀） |
-| `util/cuttypes.h` / `db/databasemanager.cpp` / `ui/cuttaskpage.cpp` | 派单新增「其他」机台：规则下拉可选 OTHER，引擎允许硬规则指向它；`cutItemHasShield()` 把端子/防水栓/材质含「屏蔽」的明细在第一遍直接归「其他」（当时的 Excel 机台列识别逻辑已于后续删除，见本表末行） |
-| `ui/mainwindow.cpp` | 补 `#btnDanger:disabled` QSS：未选中派单规则时「禁用规则 / 删除规则」与「保存修改」同步显示为灰（此前只改了 enabled 状态，红色按钮视觉上仍像可点） |
-| `db/databasemanager.cpp` | **修复「删除线束后重开又出现」**：`cut_batch` 迁移时 `oldTable` 结果集未关闭，SQLite 锁住旧表使 `DROP TABLE cut_batch` 一直静默失败，旧表残留 → 每次启动 `INSERT INTO cut_harness ... FROM cut_batch` 把已删线束回填。改为 `probe.finish()` 先释放读锁、用 `app_meta(key='cut_harness_migrated')` 保证只迁移一次、`DROP TABLE IF EXISTS` 最多重试 3 次并记日志、顺带清 `sqlite_sequence` 里的 `cut_batch` |
-| `db/databasemanager.cpp` / `ui/cuttaskpage.cpp` | 删除线束加双保险：`cutDeleteBatch` 对 `batchId<=0` 直接报错、用 `numRowsAffected()` 确认主记录真的删掉，否则回滚报错；UI 侧 UserRole 取不到时退回第 0 列文本，删除后回查 `cutBatches()` 确认该 ID 已消失才提示「删除完成」 |
-| `db/databasemanager.cpp` / `ui/cuttaskpage.cpp` | **智能派工不再使用下线表 Excel 的「机台」列**（删除原第三遍 `resolveMachine()` 硬分配）：该列只是随表带过来的历史填写，与派单规则并不一致（如 `828904-1` 在 Excel 里写 1，但没有任何规则要求它上一号机），当硬约束会让单台机台任务量暴涨。现在机台只由「防水栓/端子硬规则 → 线径能力候选 → 同材料归组 → 挑当前最闲」决定。实测同批次分布由 `57/28/27/31/27/其他14` 变为 `35/34/34/34/33/其他14`；`281934-2` 等仍由规则锁定到四号机，结果不受影响。按钮提示与派工完成弹窗文案同步改为「规则锁定 N 条」 |
-| `ui/cuttaskpage.cpp` | **下线表导入修正**：① 序号改为读 Excel「序号」列原值（先在前 40 行按表头文字「序号」定位列），不再按检测到的数据行自动计数——自动计数中途多算/漏算一行就会整体错位（实测 Excel 184 行是 K06，导入后显示成 K07）；只有在找不到序号列或该格不是数字时才回退为自动计数。② 原表末尾的「机台」列不再读取，导入预览表同步去掉「机台」列（该字段随后已从表中删除，见下一行）。已导入的旧批次仍带旧序号，需删除线束后重新导入 |
-| `db/databasemanager.cpp` / `util/cuttypes.h` | **彻底删除 `cut_item.machine_no` 字段**：`CREATE TABLE cut_item` 不再建该列，`cutItems()` / `cutImportBatch()` 的 SQL 与 `CutItem` 结构体/JSON 序列化同步移除；`createTables()` 启动时用 `PRAGMA table_info` 检测老库，存在该列则执行 `ALTER TABLE cut_item DROP COLUMN machine_no`（SQLite ≥3.35 支持，已在 3.37.2 副本上验证，184 行数据不受影响）。派工机台只看 `cut_task.machine_id` |
-| `ui/cuttaskpage.cpp` | **下线表被手工改动时的容错**：数据行不再用「长度必须是数字」做唯一准入条件，改为「回路编号 + 左端子非空，且长度或截面积至少一个是数字」。长度写成「取消」「作废」或留空时**用 `0` 占位并保留该行**，避免丢一行导致后续「原表序号 → 明细」整体错位；表尾「不下料 / 卡给压接」汇总行因长度、截面积都空，仍会跳过。解析完成后弹「原表数据异常」提示，逐条列出「原表序号 X（回路 Y）：长度「取消」不是数字，已用 0 替代」，导入信息栏同时显示异常处数。已在实测文件上验证：245 条明细、仅 1 处异常（序号 126 长度=取消），184→K06、185→K07 与原表一致 |
-
-### 10.3 经验沉淀（踩过的坑）
-
-| 现象 | 真因 | 正确做法 |
-|---|---|---|
-| `OpenPrinterW` 返回 1 但 hPrinter 恒为 0 | AutoIt `DllCall("ptr*", $var)` 的 ByRef 输出无效 | `DllStructCreate("ptr")` + `DllStructGetPtr` 传参，再 `DllStructGetData` 读回 |
-| `StartDocPrinterW` 失败、`GetLastError=124` | 第 2 参数是 **Level**，不是 `DllStructGetSize()` | Level=1 + DOC_INFO_1（3 指针） |
-| `EnumPrintersW` 枚举 0 台 / 崩溃 | DllCall 参数栈错位、空指针解引用 | 改用 **WMI** `Win32_Printer` 枚举（AutoIt `ObjGet("winmgmts:...")`） |
-| `copy /b x.prn USB001:` 返回 1 | Windows 不支持直接写 USB 端口 | 用 Win32 WritePrinter 或 .NET P/Invoke |
-| PowerShell 命令崩溃 | AutoIt 双引号里嵌 PowerShell 引号 | 把脚本**写成 .ps1 文件**再 `powershell -File` 执行 |
-| `GetSelectedIndices($lv, False)` 判断不了选中 | 返回字符串而非数组 | 第 2 参数传 `True` |
-| 下线表「批次号：样品」被读成 `006` | `XlsReader` 扫了整个 Workbook 流，后面的隐藏/模板 sheet 单元格覆盖了第一张表 | 只解析第一张 worksheet：首个 `BOF dt=0x0010` 开始，遇到下一个 `BOF` 或 `EOF` 结束 |
-| 设备端表格顶部仍是白底 | 原生 `GUICtrlCreateTab` 客户区强制白色，`SetBkColor` 和自绘表头都盖不住 | 删除原生 Tab，改为 3 个按钮 + 单个 ListView，按 `$gCurTab` 重填数据 |
-| 点空白处后「禁用规则/删除规则」仍显示红色，看着像可点 | `setEnabled(false)` 已生效，但 QSS 只定义了 `#btnDanger` / `:hover` / `:pressed`，没有 `:disabled`，显式背景色覆盖了 Qt 默认灰化 | 补 `#btnDanger:disabled{background:rgba(...);color:...}`，和已有的 `btnEntry:disabled` 对齐 |
-| 服务器连不上时弹 AutoIt 原生错误框「The requested action with this object has failed」 | WinHttp COM 调用失败未接管，`ObjCreate/Open/Send/ResponseText` 任一处抛异常都会触发默认 COM 错误对话框并终止脚本 | 启动注册 `ObjEvent("AutoIt.Error", "_ComErrorHandler")`（处理器只记日志、不读异常对象属性，避免递归）；每个 COM 调用后查 `@error` 并返回 False；调用方用 `_ShowServerError()` 弹中文提示 |
-| 删除线束提示成功，重开软件又出现（ID 还是原值） | `cut_batch`→`cut_harness` 迁移里 `oldTable` 的查询结果集没关闭，SQLite 持有旧表读锁，`DROP TABLE cut_batch` 静默失败；旧表留着，每次启动都把它回填进 `cut_harness` | 迁移前 `finish()` 关游标；用 `app_meta` 标记只迁移一次；`DROP TABLE IF EXISTS` 重试并检查 `lastError()`；删除接口校验 `batchId>0` 且 `numRowsAffected()>0`，UI 删除后回查确认 |
-
----
-
-## 11. 2026-11-19 源码审计补充（外部 AI 续改现状）
-
-> 用户反馈「昨天又用其他 AI 工具改了下线机设备端和打印机驱动」。以下为截至 2026-11-19 对源码的实际审计结论；与前文冲突时以本节为准。
-
-### 11.1 版本与配置
-
-- 当前设备端版本：基准 `Global $gAppVerBase = "20261119-b33"`；运行时按编译位数拼成 `20261119-b33-x86` / `20261119-b33-x64`。安装包文件名改为中文 `下线机设备20261119-b33-x86.exe` / `-x64.exe`；`@AutoItExe` 的文件名即完整版本号，用于更新时替换自身。
-- 打包脚本 `build_device.ps1` 统一读 `$gAppVerBase`，用 `ND_DrawingManagement_PC/logo.ico` 作图标，分别调用 `Aut2exe.exe`（x86）和 `Aut2exe_x64.exe`（x64），`/nopack` 禁用 UPX；已验证生成 exe 的 PE 架构分别为 `0x014C` / `0x8664`。脚本含中文输出名，**必须以 UTF-8 with BOM 保存**。
-- b30 重新出包时 x64 旧文件正被设备端进程占用，因此额外生成 `CutDevice_20261119-b30-x64-r2.exe`（同为 `0x8664`）；关闭正在运行的 x64 程序后可用该 r2 文件替换。
-- **b32 起配置与日志路径**：统一放 `D:\ND_DrawingManagement_Device\config.ini` 与 `D:\ND_DrawingManagement_Device\logs\`。D 盘不存在或不可写时回退到 `@ScriptDir\ND_DrawingManagement_Device`；首次运行若新位置没有 config.ini 且旧 `@ScriptDir\config.ini` 存在，会自动复制迁移。`_LogLine()` 写日志前也确保目录存在。
-- `config.ini` 现场值：server=`http://192.168.1.16:8080`、machineNo=`2`、deviceKey=`ND-M2`、printer=`Deli DL-720C`、paper=40×100mm、gap=2、font=`TSS24.BF2`、password=`0000`、refreshOnStart=1、operator=侯某某。
-- `Config.au3` 默认值：server=`http://192.168.1.16:8080`、machineNo=`1`、deviceKey=`ND-M1`、printer=`DL-720C`、copies=1、paper=40×100、gap=2、font=`TSS24.BF2`、password=`0000`、`ui.refreshOnStart=1`；机台名由 `_MachineName()` 生成，配置里的 `machineName` 已不再作为设置项使用。
-- 机台号限制 1~5；1~5 对应 一号机~五号机；操作员为空时回退到机台名。
-
-### 11.2 设备端 UI 现状
-
-- 浮窗：`FLOAT_W=430` / `FLOAT_H=560`，`WinMove` 到 `@DesktopWidth-438`、`@DesktopHeight-602`，即桌面右下角；`WS_POPUP + WS_EX_TOPMOST + WS_EX_TOOLWINDOW`。
-- 浮窗信息按员工阅读顺序拆成独立 Label：当前机器 / 任务号 / 原表序号 / 型号（大字） / 型号 / 批次号 / 操作员 / 回路 / 截面 / 长度 / 左剥皮 / 右剥皮 / 左压前 / 右压前 / 数量 / 状态；b30 起「批次」统一改为「型号」并新增「批次号」；按钮：上一条、下一条、开始/打印（绿）、已完成（红）、最小化（b29 起，原「托盘」）。
-- 主窗口：随桌面自适应（最小 1000×620），b31 起 3 个自绘标签按钮（全部/未完成/已完成）+ 单个 `$lvTasks`，按 `$gCurTab` 重填对应映射；16 列表头：`序号|任务号|型号|批次号|原表序号|回路|材质|截面|颜色|长度|左压前|右压前|数量|完成|状态|操作员`；左端子/右端子只在详情区显示。
-- 表格：原生 ListView + `$LVS_NOCOLUMNHEADER`，自绘深色标题 Label 替代白色系统表头；不再使用原生 Tab，主窗口背景即 `0x2B3046`。b31 权重 `[30,110,140,60,40,60,70,40,40,60,150,150,30,30,70,80]`（任务号收窄给型号）；字体 11 加粗、Microsoft YaHei；`_GUIImageList_Create(1,36,...)` 模拟行高；颜色走 `_ColorRef()`（BGR）；列对齐居中。
-- 底部详情区 `lblDetail`（`gMainH-244`，高 132）显示选中任务完整字段，b30 起标题改为「型号」并新增「批次号」，左/右端子仍在这里展示；通过 `AdLibRegister("_PollSelection", 50)` 轮询 Tab/ListView 选中项，`_ShowTaskDetail()` 用二维下标直接读 `$gTasks[$r][$T_xxx]`（AutoIt 不支持 `Local $a = $gTasks[$i]` 取整行，b12 已修）。
-- 主按钮与浮窗一致：刷新/设为当前任务/打印标签/开始/打印/已完成/返回浮窗/设备设置；**b28 起版本号文字与「检查更新」按钮移到主界面右下角、紧靠「设备设置」左边**，不再挤占表格上方空间。
-- **b29 状态筛选按钮组**：Tab 上方改为 4 个深色按钮「全部 / 待生产 / 进行中 / 已完成」，选中项绿色高亮；去掉设备端不会用到的「待派工」「已作废」。`_FillOneList()` 同时应用 Tab 过滤与 `$gStatusFilter`，筛选后三个 Tab 都同步生效。
-- **b29 设置页精简**：设备密钥由输入框改为 `ND-M1`~`ND-M5` 下拉；隐藏只在测试打印时用到的「份数」并固定为 1；移除「系统已安装打印机」列表（打印机下拉已列出全部），只保留配置打印机与系统默认打印机简要信息。右下版本号文字放大到 12 号加粗并提亮。
-
-### 11.3 打印驱动与标签版式（Print.au3）
-
-- 打印机：Deli DL-720C，TSPL，40×100mm、203dpi（8 dots/mm）、GAP 2mm、`DIRECTION 1`。
-- 标签由 `_BuildLabel()` 生成：12 行表格 + 底部大空框；行位置由 `$aTop[12]` / `$aH[12]` 驱动（上半区 8×45=8..368，空行 64=368..432，中心 400=纸张折叠线，下半区 3×52=432..588，大框 588..792）。
-- 列边界 `L=8, A=88, B=176, C=256, R=312`；`_TsplCell()` 按宽度自动降字号 `TSS24.BF2 → TSS16.BF2 → TSS12.BF2`，`_TsplCellTwoLine()` 处理「左压前作业/右压前作业」两行标签。
-- RAW 打印主链路：`_ListPrinters()` 用 WMI `Win32_Printer` 枚举；`_OpenPrinterByName()` / `_OpenPrinterDefault()` 必须用 `DllStructCreate("ptr")` 接句柄（AutoIt `ptr*` ByRef 无效）；`StartDocPrinterW` 依次尝试 `Level1+RAW → Level1+NULL → Level2+RAW`（第 2 参数是 Level，不是结构大小）；随后 `StartPagePrinter → WritePrinter → EndPagePrinter → EndDocPrinter → ClosePrinter`。
-- fallback：`_PrintViaFallback()` 写 `%TEMP%\cut_label_<pid>.prn` + `%TEMP%\cut_rawprint.ps1`，PowerShell 里用 C# P/Invoke 再走一次 `OpenPrinter/StartDocPrinter(h,1,DI)/WritePrinter`；输出 `OK <bytes>` 视为成功，失败保留 `.prn` 供手动处理。全程写 `logs/client-YYYYMMDD.log`。
-- `_PrintTaskLabel()` 打印成功后调用 `_ApiLogPrint()` 上报 `taskId/machineId/operator/labelNo/copies/result=success`；打印失败返回用户可理解的检查提示。
-
-### 11.4 API 与字段映射现状（Api.au3）
-
-- `_ApiAuth()` → `POST /api/device/auth`，body `machineNo + deviceKey`，返回 token。
-- `_ApiTasks()` → `POST /api/data`，`action=cut_query&what=tasks&machineId=<gMachineNo>`。
-- `_ApiStart()` → `POST /api/write`，`op=start_task` + `taskId/machineId`。
-- `_ApiConfirm()` → `POST /api/write`，`op=confirm_task` + `taskId/machineId/operator/qty`（`qty` 为本次报产条数，缺省 1；设备端点「已完成」传整条剩余数量，服务端 `nextDone = min(quantity, done + qty)`，一次完成整条任务）。
-- `_ApiLogPrint()` → `POST /api/write`，`op=log_print` + `taskId/machineId/operator/labelNo/copies/result`。
-- 服务端 `lanhttpserver.cpp` 已实现上述 op；`cutLogPrint()` 写入 `cut_print_log(task_id,machine_id,operator,label_no,copies,result,created_at)`，字段与设备端一致。
-- 任务二维数组共 22 列（`$T_COLS=22`，比主表格 16 列多 6 列内部字段）：`id, seq, batchName, circuit, material, section, color, wireLength, stripLeft, stripRight, terminalLeft, terminalRight, workLeft, workRight, quantity, doneQty, status, machineId, batchCreatedAt, operator, batchNo, taskNo`。
-- 回退规则：`batchNo` 为空取 `batchName`；`taskNo` 为空取 `String(id)`；`operator` 为空取 `$gOperator`。
-
-### 11.5 仍需处理
-
-1. **[b30/b31 已调整]** 主界面列宽二次调整：移除左端子/右端子列，新增批次号列；b31 权重 `[30,110,140,60,40,60,70,40,40,60,150,150,30,30,70,80]`，任务号收窄、型号加宽，左右压前由 220 缩到 150。
-2. 原生 ListView 无法真正单元格换行；若列宽调整后仍有省略号，下一步应考虑放弃原生 ListView（.NET DataGridView 曾在 AutoIt STA 下 COM 赋值失败，需另选自绘/第三方控件），不要继续在单元格换行上报希望。
-3. 标签打印已可用，但需在现场 WinXP / Win10 两种下线机环境复测 fallback（PowerShell 可用性与 `.NET Add-Type` 权限）。
-4. **[b28/b29/b30/b31/b32/b33 已完成]** 下线机 32/64 位版本、检查更新按 `arch` 取包、PC 设置页分别上传两种位数 exe、统一图标打包均已实现；PC Qt 本体仍只构建 64 位，没有引入 32 位 PC 包。b29 精简控件；b30 统一「型号 + 批次号」；b31 用自绘标签 + 单 ListView 彻底消除原生 Tab 白底并调整任务号/型号列宽；b32 统一中文包名上传规则、配置/log 迁移到 D 盘、派单支持「其他」机台；b33 接管 COM 异常并在服务器连不上时弹中文提示。
-
-### 11.6 派单规则与「其他」机台（b32 起）
-
-- `cut_machine` 启动时自动补一条 `code='OTHER'`、`name='其他'` 的记录，按 id 排在五台机之后；其它机台 `active=1`，「其他」不参与智能均衡，只作人工/手动下线目标。
-- PC「派单规则」页的目标机台下拉**包含「其他」**，可以把任意字段规则（如 `端子 包含 屏蔽`）指向它；`cutComputeAssignments()` 的 `ruleTargetValid()` 允许硬规则命中 OTHER，不再因为不在 `active` 列表里被丢弃。
-- **内置规则**：`cuttypes.h` 的 `cutItemHasShield()` 检查端子 / 防水栓（压前作业）/ 材质任一列含「屏蔽」，智能分配第一遍直接归「其他」，优先于用户规则，无需手工建规则。Excel「机台」列写「其他/人工/手动/OTHER」也会解析到该机台。
-- 预览机台分布顺序：一号机→五号机→其他；未分配(0)并入「其他」显示。
+| PC 构建 | `ND_DrawingManagement_PC/CMakeLists.txt` |
+| 主窗口 | `ND_DrawingManagement_PC/ui/mainwindow.cpp/h` |
+| 录入页 / 管理页 / 设置页 | `ND_DrawingManagement_PC/ui/entrydialog.*`、`managepage.*`、`settingsdialog.*` |
+| 工具页 / 芯片查询 / 模具查询 | `ND_DrawingManagement_PC/ui/toolspage.*`、`chipquerypage.*`、`moldquerypage.*` |
+| 下线任务页 | `ND_DrawingManagement_PC/ui/cuttaskpage.*` |
+| 统一提示窗 / 勾选框 | `ND_DrawingManagement_PC/ui/ndmessagebox.*`、`util/ndcheckbox.h` |
+| 数据库 | `ND_DrawingManagement_PC/db/databasemanager.cpp/h` |
+| HTTP 服务 | `ND_DrawingManagement_PC/server/lanhttpserver.cpp/h` |
+| 远程客户端 | `ND_DrawingManagement_PC/server/remoteapiclient.cpp/h` |
+| 更新管理 | `ND_DrawingManagement_PC/server/updatemanager.cpp/h` |
+| 设备端主程序 | `ND_DrawingManagement_Device/CutDevice.au3` |
+| 设备端 API / 打印 / 配置 | `ND_DrawingManagement_Device/Api.au3`、`Print.au3`、`Config.au3` |
+| 设备端构建 | `ND_DrawingManagement_Device/build_device.ps1` |
+| 本文档 | `docs/PLATFORM.md` |

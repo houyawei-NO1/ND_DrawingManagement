@@ -16,6 +16,7 @@
 #include <QComboBox>
 #include <QTableWidget>
 #include <QPlainTextEdit>
+#include <QScrollArea>
 #include <QFont>
 #include <QHeaderView>
 #include <QLineEdit>
@@ -67,6 +68,54 @@ static QTime configuredAutoTime()
 #include <QJsonArray>
 #include <QJsonObject>
 
+// 连接类日志把 IP / 账号 / 状态放在 detail(JSON) 里。列表列不额外扩列，
+// 直接在“名称”列显示具体连接信息；去重仍按 action+name，不会按 IP 拆成多条。
+static QJsonObject opLogDetailFields(const QString &detail)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(detail.toUtf8());
+    QJsonObject out;
+    if (!doc.isArray()) return out;
+    for (const QJsonValue &v : doc.array()) {
+        const QJsonObject row = v.toObject();
+        const QString field = row.value(QStringLiteral("field")).toString();
+        if (!field.isEmpty())
+            out.insert(field, row.value(QStringLiteral("after")).toString());
+    }
+    return out;
+}
+
+static QString opLogDisplayName(const OpLog &l)
+{
+    const QJsonObject f = opLogDetailFields(l.detail);
+    const QString ip = f.value(QStringLiteral("IP")).toString();
+    const QString account = f.value(QStringLiteral("账号/设备")).toString();
+    const QString state = f.value(QStringLiteral("状态")).toString();
+
+    if (l.action.contains(QStringLiteral("手机"))) {
+        if (!ip.isEmpty())
+            return QStringLiteral("手机 %1 已同步").arg(ip);
+        return l.name;
+    }
+    if (l.action.contains(QStringLiteral("网页"))) {
+        if (!ip.isEmpty())
+            return state.isEmpty() ? QStringLiteral("网页端 %1 已连接").arg(ip) : state;
+        return l.name;
+    }
+    if (l.action.contains(QStringLiteral("下线机"))) {
+        if (!ip.isEmpty())
+            return state.isEmpty() ? QStringLiteral("下线机设备 %1 已连接").arg(ip) : state;
+        return l.name;
+    }
+    if (l.action.contains(QStringLiteral("客户机"))) {
+        if (ip.isEmpty()) return l.name;
+        if (!state.isEmpty()) return state;
+        return (!account.isEmpty() && account != QStringLiteral("（未登录）"))
+            ? QStringLiteral("客户端 %1 已连接，用户 %2 已登录").arg(ip, account)
+            : QStringLiteral("客户端 %1 已连接").arg(ip);
+    }
+    return l.name;
+}
+
 SettingsDialog::SettingsDialog(QWidget *parent) : QWidget(parent)
 {
     setWindowTitle(QStringLiteral("设置"));
@@ -104,134 +153,173 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QWidget(parent)
 // ==================== 版本管理 ====================
 void SettingsDialog::buildVersionTab()
 {
-    QWidget *page = new QWidget(this);
+    QScrollArea *scroll = new QScrollArea(m_tabs);
+    scroll->setObjectName(QStringLiteral("versionScroll"));
+    scroll->setWidgetResizable(true);
+    QWidget *page = new QWidget(scroll);
+    page->setObjectName(QStringLiteral("versionContent"));
+    page->setStyleSheet(QStringLiteral(
+        "QWidget#versionContent{background:#1B2233;}"
+        "QWidget#versionCard{background:#232B3F;border:1px solid #34405A;border-radius:14px;}"
+        "QLabel#versionCardTitle{font-size:16px;font-weight:bold;color:#43CF7C;padding-bottom:2px;}"
+        "QLabel#versionInfo{color:#D6DEEC;font-size:12px;}"
+        "QLabel#versionHint{color:#8FA0BC;font-size:12px;}"
+        "QLabel#versionStatus{color:#9FB0C9;font-size:12px;}"
+        "QLabel#versionLogTitle{color:#B8C6DC;font-size:12px;font-weight:bold;}"
+        "QPlainTextEdit#versionLog{background:#1B2233;border:1px solid #3A4660;border-radius:8px;"
+        "color:#E6EDF5;padding:6px;selection-background-color:#2D7FE0;}"
+        "QProgressBar#versionBar{background:#1B2233;border:1px solid #34405A;border-radius:7px;"
+        "height:12px;text-align:center;color:#D6DEEC;}"
+        "QProgressBar#versionBar::chunk{background:#43CF7C;border-radius:7px;}"));
+    scroll->setWidget(page);
+
     QVBoxLayout *lay = new QVBoxLayout(page);
-    lay->setContentsMargins(16, 14, 16, 14);
-    lay->setSpacing(12);
+    lay->setContentsMargins(18, 16, 18, 16);
+    lay->setSpacing(14);
 
+    auto makeCard = [page](const QString &title, QVBoxLayout **out) -> QWidget * {
+        QWidget *card = new QWidget(page);
+        card->setObjectName(QStringLiteral("versionCard"));
+        QVBoxLayout *cl = new QVBoxLayout(card);
+        cl->setContentsMargins(16, 14, 16, 14);
+        cl->setSpacing(10);
+        QLabel *h = new QLabel(title, card);
+        h->setObjectName(QStringLiteral("versionCardTitle"));
+        cl->addWidget(h);
+        *out = cl;
+        return card;
+    };
+    auto addLogEdit = [](QWidget *parent, QVBoxLayout *box, const QString &title,
+                         const QString &placeholder) -> QPlainTextEdit * {
+        QLabel *t = new QLabel(title, parent);
+        t->setObjectName(QStringLiteral("versionLogTitle"));
+        box->addWidget(t);
+        QPlainTextEdit *edit = new QPlainTextEdit(parent);
+        edit->setObjectName(QStringLiteral("versionLog"));
+        edit->setPlaceholderText(placeholder);
+        edit->setFixedHeight(72);
+        box->addWidget(edit);
+        return edit;
+    };
+    // 顶部：说明 + 全局进度/状态 + 刷新
+    QVBoxLayout *headLay = nullptr;
+    QWidget *head = makeCard(QStringLiteral("版本管理"), &headLay);
+    QHBoxLayout *headRow = new QHBoxLayout();
     QLabel *tip = new QLabel(QStringLiteral(
-        "安装包统一存放在服务器工作路径的「安装包」文件夹，服务器始终只保留最新一份；"
-        "版本号即程序构建日期。上传后，服务器和所有客户端都能通过「工具 → 关于 → 检查更新」"
-        "或标题栏的版本号下载并直接覆盖安装。"), page);
-    tip->setObjectName(QStringLiteral("previewInfo"));
+        "安装包统一存放在服务器工作路径的「安装包」文件夹，每种类型只保留最新一份。"
+        "上传后，PC / 网页 / 手机 / 下线机设备端均可检查更新；更新日志留空会自动沿用该端上一次内容。"), head);
+    tip->setObjectName(QStringLiteral("versionHint"));
     tip->setWordWrap(true);
-    lay->addWidget(tip);
-
-    m_lblUpdateInfo = new QLabel(QStringLiteral("正在读取版本信息…"), page);
-    m_lblUpdateInfo->setWordWrap(true);
-    lay->addWidget(m_lblUpdateInfo);
-
-    QHBoxLayout *row = new QHBoxLayout();
-    m_lblUpdateFile = new QLabel(QStringLiteral("未选择安装包"), page);
-    m_lblUpdateFile->setObjectName(QStringLiteral("previewInfo"));
-    row->addWidget(m_lblUpdateFile, 1);
-    QPushButton *btnPick = new QPushButton(QStringLiteral("选择安装包"), page);
-    btnPick->setObjectName(QStringLiteral("btnGhost"));
-    btnPick->setCursor(Qt::PointingHandCursor);
-    connect(btnPick, &QPushButton::clicked, this, &SettingsDialog::onPickUpdatePackage);
-    row->addWidget(btnPick);
-    QPushButton *btnUpload = new QPushButton(QStringLiteral("上传安装包"), page);
-    btnUpload->setObjectName(QStringLiteral("btnEntry"));
-    btnUpload->setCursor(Qt::PointingHandCursor);
-    connect(btnUpload, &QPushButton::clicked, this, &SettingsDialog::onUploadUpdatePackage);
-    row->addWidget(btnUpload);
-    QPushButton *btnRefresh = new QPushButton(QStringLiteral("刷新"), page);
+    headRow->addWidget(tip, 1);
+    QPushButton *btnRefresh = new QPushButton(QStringLiteral("刷新"), head);
     btnRefresh->setObjectName(QStringLiteral("btnGhost"));
     btnRefresh->setCursor(Qt::PointingHandCursor);
     connect(btnRefresh, &QPushButton::clicked, this, &SettingsDialog::refreshUpdateInfo);
-    row->addWidget(btnRefresh);
-    lay->addLayout(row);
-
-    m_barUpdate = new QProgressBar(page);
+    headRow->addWidget(btnRefresh);
+    headLay->addLayout(headRow);
+    m_barUpdate = new QProgressBar(head);
+    m_barUpdate->setObjectName(QStringLiteral("versionBar"));
     m_barUpdate->setRange(0, 100);
     m_barUpdate->setValue(0);
-    lay->addWidget(m_barUpdate);
-
-    m_lblUpdateStatus = new QLabel(QStringLiteral(
-        "选择新版安装包后点「上传安装包」，服务器上的旧安装包会被自动替换。"), page);
-    m_lblUpdateStatus->setObjectName(QStringLiteral("previewInfo"));
+    headLay->addWidget(m_barUpdate);
+    m_lblUpdateStatus = new QLabel(QStringLiteral("选择安装包后点「上传安装包」，服务器上的旧包会自动替换。"), head);
+    m_lblUpdateStatus->setObjectName(QStringLiteral("versionStatus"));
     m_lblUpdateStatus->setWordWrap(true);
-    lay->addWidget(m_lblUpdateStatus);
+    headLay->addWidget(m_lblUpdateStatus);
+    lay->addWidget(head);
 
-    // ===== 手机端安装包（APK）：与 PC 安装包同样的选择 / 上传 / 版本显示 =====
-    QLabel *mobileTip = new QLabel(QStringLiteral(
-        "手机端：上传 APK 后，手机与电脑处于同一局域网时，可在手机 APP「关于 → 检查更新」下载安装；"
-        "PC 端「关于」页也可直接下载 APK 文件。"), page);
-    mobileTip->setObjectName(QStringLiteral("previewInfo"));
-    mobileTip->setWordWrap(true);
-    lay->addWidget(mobileTip);
+    // PC / 网页端共用同一安装包，但更新日志分开填写
+    QVBoxLayout *pcLay = nullptr;
+    QWidget *pcCard = makeCard(QStringLiteral("PC 客户端 / 网页端（同一安装包）"), &pcLay);
+    m_lblUpdateInfo = new QLabel(QStringLiteral("正在读取版本信息…"), pcCard);
+    m_lblUpdateInfo->setObjectName(QStringLiteral("versionInfo"));
+    m_lblUpdateInfo->setWordWrap(true);
+    pcLay->addWidget(m_lblUpdateInfo);
+    QHBoxLayout *pcLogs = new QHBoxLayout();
+    QVBoxLayout *pcLogCol = new QVBoxLayout();
+    QVBoxLayout *webLogCol = new QVBoxLayout();
+    m_pcLogEdit = addLogEdit(pcCard, pcLogCol, QStringLiteral("PC 端更新日志"),
+        QStringLiteral("显示在 PC「检查更新」弹窗和每日更新通知中"));
+    m_webLogEdit = addLogEdit(pcCard, webLogCol, QStringLiteral("网页端更新日志"),
+        QStringLiteral("显示在网页端「关于」页的更新日志列表中"));
+    pcLogs->addLayout(pcLogCol);
+    pcLogs->addLayout(webLogCol);
+    pcLay->addLayout(pcLogs);
+    QHBoxLayout *pcRow = new QHBoxLayout();
+    m_lblUpdateFile = new QLabel(QStringLiteral("未选择安装包"), pcCard);
+    m_lblUpdateFile->setObjectName(QStringLiteral("versionHint"));
+    pcRow->addWidget(m_lblUpdateFile, 1);
+    QPushButton *btnPick = new QPushButton(QStringLiteral("选择安装包"), pcCard);
+    btnPick->setObjectName(QStringLiteral("btnGhost"));
+    btnPick->setCursor(Qt::PointingHandCursor);
+    connect(btnPick, &QPushButton::clicked, this, &SettingsDialog::onPickUpdatePackage);
+    pcRow->addWidget(btnPick);
+    QPushButton *btnUpload = new QPushButton(QStringLiteral("上传安装包"), pcCard);
+    btnUpload->setObjectName(QStringLiteral("btnEntry"));
+    btnUpload->setCursor(Qt::PointingHandCursor);
+    connect(btnUpload, &QPushButton::clicked, this, &SettingsDialog::onUploadUpdatePackage);
+    pcRow->addWidget(btnUpload);
+    pcLay->addLayout(pcRow);
+    lay->addWidget(pcCard);
 
-    m_lblMobileInfo = new QLabel(QStringLiteral("服务器手机版本：点「刷新」查询"), page);
+    QHBoxLayout *bottom = new QHBoxLayout();
+    bottom->setSpacing(14);
+
+    // 手机 APK
+    QVBoxLayout *apkLay = nullptr;
+    QWidget *apkCard = makeCard(QStringLiteral("手机客户端（Android APK）"), &apkLay);
+    m_lblMobileInfo = new QLabel(QStringLiteral("服务器手机版本：点「刷新」查询"), apkCard);
+    m_lblMobileInfo->setObjectName(QStringLiteral("versionInfo"));
     m_lblMobileInfo->setWordWrap(true);
-    lay->addWidget(m_lblMobileInfo);
-
-    QHBoxLayout *mrow = new QHBoxLayout();
-    m_lblMobileFile = new QLabel(QStringLiteral("未选择 APK"), page);
-    m_lblMobileFile->setObjectName(QStringLiteral("previewInfo"));
-    mrow->addWidget(m_lblMobileFile, 1);
-    QPushButton *btnPickApk = new QPushButton(QStringLiteral("选择手机安装包"), page);
+    apkLay->addWidget(m_lblMobileInfo);
+    m_androidLogEdit = addLogEdit(apkCard, apkLay, QStringLiteral("更新日志"),
+        QStringLiteral("显示在手机「检查更新」中"));
+    QHBoxLayout *apkRow = new QHBoxLayout();
+    m_lblMobileFile = new QLabel(QStringLiteral("未选择 APK"), apkCard);
+    m_lblMobileFile->setObjectName(QStringLiteral("versionHint"));
+    apkRow->addWidget(m_lblMobileFile, 1);
+    QPushButton *btnPickApk = new QPushButton(QStringLiteral("选择 APK"), apkCard);
     btnPickApk->setObjectName(QStringLiteral("btnGhost"));
     btnPickApk->setCursor(Qt::PointingHandCursor);
     connect(btnPickApk, &QPushButton::clicked, this, &SettingsDialog::onPickAndroidPackage);
-    mrow->addWidget(btnPickApk);
-    QPushButton *btnUploadApk = new QPushButton(QStringLiteral("上传手机安装包"), page);
+    apkRow->addWidget(btnPickApk);
+    QPushButton *btnUploadApk = new QPushButton(QStringLiteral("上传 APK"), apkCard);
     btnUploadApk->setObjectName(QStringLiteral("btnEntry"));
     btnUploadApk->setCursor(Qt::PointingHandCursor);
     connect(btnUploadApk, &QPushButton::clicked, this, &SettingsDialog::onUploadAndroidPackage);
-    mrow->addWidget(btnUploadApk);
-    lay->addLayout(mrow);
+    apkRow->addWidget(btnUploadApk);
+    apkLay->addLayout(apkRow);
+    bottom->addWidget(apkCard);
 
-    // ===== 下线机 Device（AutoIt exe）：32 位 / 64 位分别上传、分别分发 =====
-    QLabel *deviceTip = new QLabel(QStringLiteral(
-        "下线机设备端：4 台 WinXP 上传 32 位 exe，1 台 Win10 上传 64 位 exe。安装包由 AutoIt 打包脚本"
-        "生成，文件名为「下线机设备20261119-b33-x86.exe / -x64.exe」（以 -x86.exe / -x64.exe 结尾）；"
-        "现场主界面点「检查更新」时按自身位数自动取对应版本。"), page);
-    deviceTip->setObjectName(QStringLiteral("previewInfo"));
-    deviceTip->setWordWrap(true);
-    lay->addWidget(deviceTip);
+    // 下线机设备端
+    QVBoxLayout *devLay = nullptr;
+    QWidget *devCard = makeCard(QStringLiteral("下线机设备端（AutoIt x86）"), &devLay);
+    m_lblDeviceInfo = new QLabel(QStringLiteral("服务器下线机版本：点「刷新」查询"), devCard);
+    m_lblDeviceInfo->setObjectName(QStringLiteral("versionInfo"));
+    m_lblDeviceInfo->setWordWrap(true);
+    devLay->addWidget(m_lblDeviceInfo);
+    m_deviceLogEdit = addLogEdit(devCard, devLay, QStringLiteral("更新日志"),
+        QStringLiteral("显示在现场机器「检查更新」中"));
+    QHBoxLayout *devRow = new QHBoxLayout();
+    m_lblDeviceFile = new QLabel(QStringLiteral("未选择安装包"), devCard);
+    m_lblDeviceFile->setObjectName(QStringLiteral("versionHint"));
+    devRow->addWidget(m_lblDeviceFile, 1);
+    QPushButton *btnPickDev = new QPushButton(QStringLiteral("选择安装包"), devCard);
+    btnPickDev->setObjectName(QStringLiteral("btnGhost"));
+    btnPickDev->setCursor(Qt::PointingHandCursor);
+    connect(btnPickDev, &QPushButton::clicked, this, &SettingsDialog::onPickDevicePackage);
+    devRow->addWidget(btnPickDev);
+    QPushButton *btnUploadDev = new QPushButton(QStringLiteral("上传安装包"), devCard);
+    btnUploadDev->setObjectName(QStringLiteral("btnEntry"));
+    btnUploadDev->setCursor(Qt::PointingHandCursor);
+    connect(btnUploadDev, &QPushButton::clicked, this, &SettingsDialog::onUploadDevicePackage);
+    devRow->addWidget(btnUploadDev);
+    devLay->addLayout(devRow);
+    bottom->addWidget(devCard);
 
-    m_lblDeviceX86Info = new QLabel(QStringLiteral("服务器下线机 32 位版本：点「刷新」查询"), page);
-    m_lblDeviceX86Info->setWordWrap(true);
-    lay->addWidget(m_lblDeviceX86Info);
-
-    QHBoxLayout *d86row = new QHBoxLayout();
-    m_lblDeviceX86File = new QLabel(QStringLiteral("未选择 32 位安装包"), page);
-    m_lblDeviceX86File->setObjectName(QStringLiteral("previewInfo"));
-    d86row->addWidget(m_lblDeviceX86File, 1);
-    QPushButton *btnPickDev86 = new QPushButton(QStringLiteral("选择 32 位安装包"), page);
-    btnPickDev86->setObjectName(QStringLiteral("btnGhost"));
-    btnPickDev86->setCursor(Qt::PointingHandCursor);
-    connect(btnPickDev86, &QPushButton::clicked, this, &SettingsDialog::onPickDeviceX86Package);
-    d86row->addWidget(btnPickDev86);
-    QPushButton *btnUploadDev86 = new QPushButton(QStringLiteral("上传 32 位"), page);
-    btnUploadDev86->setObjectName(QStringLiteral("btnEntry"));
-    btnUploadDev86->setCursor(Qt::PointingHandCursor);
-    connect(btnUploadDev86, &QPushButton::clicked, this, &SettingsDialog::onUploadDeviceX86Package);
-    d86row->addWidget(btnUploadDev86);
-    lay->addLayout(d86row);
-
-    m_lblDeviceX64Info = new QLabel(QStringLiteral("服务器下线机 64 位版本：点「刷新」查询"), page);
-    m_lblDeviceX64Info->setWordWrap(true);
-    lay->addWidget(m_lblDeviceX64Info);
-
-    QHBoxLayout *d64row = new QHBoxLayout();
-    m_lblDeviceX64File = new QLabel(QStringLiteral("未选择 64 位安装包"), page);
-    m_lblDeviceX64File->setObjectName(QStringLiteral("previewInfo"));
-    d64row->addWidget(m_lblDeviceX64File, 1);
-    QPushButton *btnPickDev64 = new QPushButton(QStringLiteral("选择 64 位安装包"), page);
-    btnPickDev64->setObjectName(QStringLiteral("btnGhost"));
-    btnPickDev64->setCursor(Qt::PointingHandCursor);
-    connect(btnPickDev64, &QPushButton::clicked, this, &SettingsDialog::onPickDeviceX64Package);
-    d64row->addWidget(btnPickDev64);
-    QPushButton *btnUploadDev64 = new QPushButton(QStringLiteral("上传 64 位"), page);
-    btnUploadDev64->setObjectName(QStringLiteral("btnEntry"));
-    btnUploadDev64->setCursor(Qt::PointingHandCursor);
-    connect(btnUploadDev64, &QPushButton::clicked, this, &SettingsDialog::onUploadDeviceX64Package);
-    d64row->addWidget(btnUploadDev64);
-    lay->addLayout(d64row);
-
+    lay->addLayout(bottom);
     lay->addStretch(1);
-    m_tabs->addTab(page, QStringLiteral("版本管理"));
+    m_tabs->addTab(scroll, QStringLiteral("版本管理"));
 
     m_lblUpdateInfo->setText(QStringLiteral("本机角色：%1\n本机版本：%2\n服务器版本：点「刷新」查询")
         .arg(DatabaseManager::isServer() ? QStringLiteral("服务器主机") : QStringLiteral("客户端"),
@@ -258,10 +346,8 @@ void SettingsDialog::refreshUpdateInfo()
         m_lblUpdateInfo->setText(lines.join(QLatin1Char('\n')));
         if (m_lblMobileInfo)
             m_lblMobileInfo->setText(QStringLiteral("服务器手机版本：未连接服务器，点「刷新」重试"));
-        if (m_lblDeviceX86Info)
-            m_lblDeviceX86Info->setText(QStringLiteral("服务器下线机 32 位版本：未连接服务器，点「刷新」重试"));
-        if (m_lblDeviceX64Info)
-            m_lblDeviceX64Info->setText(QStringLiteral("服务器下线机 64 位版本：未连接服务器，点「刷新」重试"));
+        if (m_lblDeviceInfo)
+            m_lblDeviceInfo->setText(QStringLiteral("服务器下线机版本：未连接服务器，点「刷新」重试"));
         return;
     }
     QApplication::setOverrideCursor(Qt::WaitCursor);
@@ -269,12 +355,9 @@ void SettingsDialog::refreshUpdateInfo()
     const UpdateInfo info = UpdateManager::instance().checkUpdate(&err);
     QString merr;
     const UpdateInfo mobile = UpdateManager::instance().checkUpdate(&merr, PackageKind::Android);
-    QString derr86;
-    const UpdateInfo dev86 = UpdateManager::instance().checkUpdate(
-        &derr86, PackageKind::Device, PackageArch::X86);
-    QString derr64;
-    const UpdateInfo dev64 = UpdateManager::instance().checkUpdate(
-        &derr64, PackageKind::Device, PackageArch::X64);
+    QString derr;
+    const UpdateInfo dev = UpdateManager::instance().checkUpdate(
+        &derr, PackageKind::Device, PackageArch::X86);
     QApplication::restoreOverrideCursor();
     m_updateInfoLoaded = true;
     if (info.available) {
@@ -286,40 +369,43 @@ void SettingsDialog::refreshUpdateInfo()
                          .arg(DatabaseManager::isServer()
                                   ? UpdateManager::packageDirectory()
                                   : QStringLiteral("服务器主机工作路径 / 安装包")));
+        if (!info.changeLog.isEmpty())
+            lines.append(QStringLiteral("PC 端更新日志：\n%1").arg(info.changeLog));
+        if (!info.webChangeLog.isEmpty())
+            lines.append(QStringLiteral("网页端更新日志：\n%1").arg(info.webChangeLog));
     } else {
         lines.append(QStringLiteral("服务器版本：%1")
                          .arg(err.isEmpty() ? QStringLiteral("暂无安装包，请先上传") : err));
     }
     m_lblUpdateInfo->setText(lines.join(QLatin1Char('\n')));
+    if (m_pcLogEdit) m_pcLogEdit->setPlainText(info.changeLog);
+    if (m_webLogEdit) m_webLogEdit->setPlainText(info.webChangeLog);
     if (m_lblMobileInfo) {
-        if (mobile.available)
-            m_lblMobileInfo->setText(QStringLiteral("服务器手机版本：%1（%2）")
+        if (mobile.available) {
+            m_lblMobileInfo->setText(QStringLiteral("服务器手机版本：%1（%2）\n更新日志：%3")
                                          .arg(mobile.version,
-                                              UpdateManager::readableSize(mobile.size)));
-        else
+                                              UpdateManager::readableSize(mobile.size),
+                                              mobile.changeLog.isEmpty()
+                                                  ? QStringLiteral("无") : mobile.changeLog));
+        } else {
             m_lblMobileInfo->setText(QStringLiteral("服务器手机版本：%1")
                                          .arg(merr.isEmpty()
                                                   ? QStringLiteral("暂无 APK，请先上传") : merr));
+        }
+        if (m_androidLogEdit) m_androidLogEdit->setPlainText(mobile.changeLog);
     }
-    if (m_lblDeviceX86Info) {
-        if (dev86.available)
-            m_lblDeviceX86Info->setText(QStringLiteral("服务器下线机 32 位版本：%1（%2）")
-                                            .arg(dev86.version,
-                                                 UpdateManager::readableSize(dev86.size)));
-        else
-            m_lblDeviceX86Info->setText(QStringLiteral("服务器下线机 32 位版本：%1")
-                                            .arg(derr86.isEmpty()
-                                                     ? QStringLiteral("暂无 32 位安装包") : derr86));
-    }
-    if (m_lblDeviceX64Info) {
-        if (dev64.available)
-            m_lblDeviceX64Info->setText(QStringLiteral("服务器下线机 64 位版本：%1（%2）")
-                                            .arg(dev64.version,
-                                                 UpdateManager::readableSize(dev64.size)));
-        else
-            m_lblDeviceX64Info->setText(QStringLiteral("服务器下线机 64 位版本：%1")
-                                            .arg(derr64.isEmpty()
-                                                     ? QStringLiteral("暂无 64 位安装包") : derr64));
+    if (m_lblDeviceInfo) {
+        if (dev.available) {
+            m_lblDeviceInfo->setText(QStringLiteral("服务器下线机版本：%1（%2）\n更新日志：%3")
+                                         .arg(dev.version, UpdateManager::readableSize(dev.size),
+                                              dev.changeLog.isEmpty()
+                                                  ? QStringLiteral("无") : dev.changeLog));
+        } else {
+            m_lblDeviceInfo->setText(QStringLiteral("服务器下线机版本：%1")
+                                         .arg(derr.isEmpty()
+                                                  ? QStringLiteral("暂无安装包，请先上传") : derr));
+        }
+        if (m_deviceLogEdit) m_deviceLogEdit->setPlainText(dev.changeLog);
     }
 }
 
@@ -354,11 +440,13 @@ void SettingsDialog::onUploadUpdatePackage()
     m_lblUpdateStatus->setText(QStringLiteral("正在上传，请勿关闭程序…"));
     QApplication::setOverrideCursor(Qt::WaitCursor);
     QString err;
+    const QString changeLog = m_pcLogEdit ? m_pcLogEdit->toPlainText().trimmed() : QString();
+    const QString webChangeLog = m_webLogEdit ? m_webLogEdit->toPlainText().trimmed() : QString();
     const bool ok = UpdateManager::instance().uploadPackage(m_updateFilePath, &err,
         [this](int percent) {
             m_barUpdate->setValue(percent);
             QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-        });
+        }, PackageKind::Pc, PackageArch::Unknown, changeLog, webChangeLog);
     QApplication::restoreOverrideCursor();
     if (!ok) {
         m_lblUpdateStatus->setText(QStringLiteral("上传失败：%1").arg(err));
@@ -402,11 +490,12 @@ void SettingsDialog::onUploadAndroidPackage()
     m_lblUpdateStatus->setText(QStringLiteral("正在上传 APK，请勿关闭程序…"));
     QApplication::setOverrideCursor(Qt::WaitCursor);
     QString err;
+    const QString changeLog = m_androidLogEdit ? m_androidLogEdit->toPlainText().trimmed() : QString();
     const bool ok = UpdateManager::instance().uploadPackage(m_androidFilePath, &err,
         [this](int percent) {
             m_barUpdate->setValue(percent);
             QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-        }, PackageKind::Android);
+        }, PackageKind::Android, PackageArch::Unknown, changeLog);
     QApplication::restoreOverrideCursor();
     if (!ok) {
         m_lblUpdateStatus->setText(QStringLiteral("上传失败：%1").arg(err));
@@ -418,55 +507,45 @@ void SettingsDialog::onUploadAndroidPackage()
     refreshUpdateInfo();
 }
 
-void SettingsDialog::pickDevicePackage(PackageArch arch)
+void SettingsDialog::pickDevicePackage()
 {
-    const bool is64 = (arch == PackageArch::X64);
-    const QString bitText = is64 ? QStringLiteral("64") : QStringLiteral("32");
     const QString devDir = QStringLiteral(
         "E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_Device");
-    const QString filter = is64
-        ? QStringLiteral("64 位下线机安装包 (下线机设备*x64.exe);;旧版命名 (*_*_x64.exe);;所有文件 (*)")
-        : QStringLiteral("32 位下线机安装包 (下线机设备*x86.exe);;旧版命名 (*_*_x86.exe);;所有文件 (*)");
+    const QString filter = QStringLiteral(
+        "下线机安装包 (下线机设备*x86.exe);;旧版命名 (*_*_x86.exe);;所有文件 (*)");
     const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("选择 %1 位下线机安装包").arg(bitText),
+        this, QStringLiteral("选择下线机安装包"),
         QDir(devDir).exists() ? devDir : QString(), filter);
     if (path.isEmpty())
         return;
 
     const QFileInfo fi(path);
-    const QString selected = QStringLiteral("已选择：%1（%2）")
-                                 .arg(fi.fileName(), UpdateManager::readableSize(fi.size()));
-    if (is64) {
-        m_deviceX64FilePath = path;
-        if (m_lblDeviceX64File) m_lblDeviceX64File->setText(selected);
-    } else {
-        m_deviceX86FilePath = path;
-        if (m_lblDeviceX86File) m_lblDeviceX86File->setText(selected);
-    }
+    m_deviceFilePath = path;
+    if (m_lblDeviceFile)
+        m_lblDeviceFile->setText(QStringLiteral("已选择：%1（%2）")
+                                     .arg(fi.fileName(), UpdateManager::readableSize(fi.size())));
     m_lblUpdateStatus->setText(QStringLiteral(
-        "已选择 %1 位安装包，点击同一行的「上传」按钮上传到服务器。").arg(bitText));
+        "已选择安装包，点击同一行的「上传安装包」按钮上传到服务器。"));
     m_barUpdate->setValue(0);
 }
 
-void SettingsDialog::uploadDevicePackage(PackageArch arch)
+void SettingsDialog::uploadDevicePackage()
 {
-    const bool is64 = (arch == PackageArch::X64);
-    const QString bitText = is64 ? QStringLiteral("64") : QStringLiteral("32");
-    const QString &path = is64 ? m_deviceX64FilePath : m_deviceX86FilePath;
-    if (path.isEmpty() || !QFileInfo::exists(path)) {
+    if (m_deviceFilePath.isEmpty() || !QFileInfo::exists(m_deviceFilePath)) {
         NdMessageBox::warning(this, QStringLiteral("上传下线机安装包"),
-                              QStringLiteral("请先选择 %1 位安装包（.exe）").arg(bitText));
+                              QStringLiteral("请先选择下线机安装包（.exe）"));
         return;
     }
     m_barUpdate->setValue(0);
-    m_lblUpdateStatus->setText(QStringLiteral("正在上传 %1 位下线机安装包，请勿关闭程序…").arg(bitText));
+    m_lblUpdateStatus->setText(QStringLiteral("正在上传下线机安装包，请勿关闭程序…"));
     QApplication::setOverrideCursor(Qt::WaitCursor);
     QString err;
-    const bool ok = UpdateManager::instance().uploadPackage(path, &err,
+    const QString changeLog = m_deviceLogEdit ? m_deviceLogEdit->toPlainText().trimmed() : QString();
+    const bool ok = UpdateManager::instance().uploadPackage(m_deviceFilePath, &err,
         [this](int percent) {
             m_barUpdate->setValue(percent);
             QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-        }, PackageKind::Device, arch);
+        }, PackageKind::Device, PackageArch::X86, changeLog);
     QApplication::restoreOverrideCursor();
     if (!ok) {
         m_lblUpdateStatus->setText(QStringLiteral("上传失败：%1").arg(err));
@@ -474,29 +553,18 @@ void SettingsDialog::uploadDevicePackage(PackageArch arch)
         return;
     }
     m_lblUpdateStatus->setText(QStringLiteral(
-        "上传完成：服务器 %1 位下线机安装包已更新，对应位数的下线机可在主界面点击「检查更新」"
-        "下载并覆盖安装。").arg(bitText));
+        "上传完成：服务器下线机安装包已更新，现场机器在主界面点「检查更新」即可下载覆盖安装。"));
     refreshUpdateInfo();
 }
 
-void SettingsDialog::onPickDeviceX86Package()
+void SettingsDialog::onPickDevicePackage()
 {
-    pickDevicePackage(PackageArch::X86);
+    pickDevicePackage();
 }
 
-void SettingsDialog::onUploadDeviceX86Package()
+void SettingsDialog::onUploadDevicePackage()
 {
-    uploadDevicePackage(PackageArch::X86);
-}
-
-void SettingsDialog::onPickDeviceX64Package()
-{
-    pickDevicePackage(PackageArch::X64);
-}
-
-void SettingsDialog::onUploadDeviceX64Package()
-{
-    uploadDevicePackage(PackageArch::X64);
+    uploadDevicePackage();
 }
 
 // ==================== 字段管理 ====================
@@ -698,9 +766,10 @@ void SettingsDialog::refreshOpLogTable()
             it->setTextAlignment(Qt::AlignCenter);
             m_opLogTable->setItem(i, c, it);
         };
+        const QString displayName = opLogDisplayName(l);
         put(0, l.createdAt.toString(QStringLiteral("yyyy-MM-dd hh:mm:ss")));
         put(1, l.model);
-        put(2, l.name);
+        put(2, displayName);
         put(3, l.oper);
         put(4, l.action);
 
@@ -710,7 +779,7 @@ void SettingsDialog::refreshOpLogTable()
         btnView->setProperty("logId", l.id);
         btnView->setProperty("logInfo", QStringLiteral("%1 于 %2 对型号「%3」（%4）执行：%5")
             .arg(l.oper, l.createdAt.toString(QStringLiteral("yyyy-MM-dd hh:mm:ss")),
-                 l.model, l.name, l.action));
+                 l.model, displayName, l.action));
         btnView->setProperty("logDetail", l.detail);
         connect(btnView, &QPushButton::clicked, this, &SettingsDialog::onViewOpLog);
         m_opLogTable->setCellWidget(i, 5, btnView);
@@ -732,7 +801,8 @@ void SettingsDialog::onViewOpLog()
     QPushButton *btn = qobject_cast<QPushButton *>(sender());
     if (!btn) return;
     const QString info = btn->property("logInfo").toString();
-    const QJsonDocument doc = QJsonDocument::fromJson(btn->property("logDetail").toString().toUtf8());
+    const QString rawDetail = btn->property("logDetail").toString();
+    const QJsonDocument doc = QJsonDocument::fromJson(rawDetail.toUtf8());
 
     QString html = QStringLiteral(
         "<div style='color:rgba(255,255,255,.88);font-size:13px;line-height:150%'>%1</div><br>"
@@ -756,8 +826,17 @@ void SettingsDialog::onViewOpLog()
                      o.value(QStringLiteral("after")).toString().toHtmlEscaped());
         }
     }
-    if (!n)
-        html += QStringLiteral("<tr><td colspan='3' style='color:#8a90a6'>无字段变化</td></tr>");
+    if (!n) {
+        if (rawDetail.trimmed().isEmpty()) {
+            html += QStringLiteral("<tr><td colspan='3' style='color:#8a90a6'>无字段变化</td></tr>");
+        } else {
+            // 兼容旧日志：detail 不是 JSON 数组时按普通说明显示，例如“机台5”。
+            html += QStringLiteral(
+                "<tr style='background:rgba(255,255,255,.04)'>"
+                "<td>日志说明</td><td></td><td style='color:#43CF7C'>%1</td></tr>")
+                .arg(rawDetail.toHtmlEscaped());
+        }
+    }
     html += QStringLiteral("</table>");
     NdMessageBox::details(this, QStringLiteral("操作明细"), html);
 }

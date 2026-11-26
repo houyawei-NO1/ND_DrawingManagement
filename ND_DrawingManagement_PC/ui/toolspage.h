@@ -11,7 +11,7 @@ class QComboBox;
 class QTableWidget;
 class QLineEdit;
 class QLabel;
-class QCheckBox;
+class NdCheckBox;
 class QTimeEdit;
 
 // 工具页：子菜单沿用设置页的 QTabWidget 风格，包含「库存查询」和「关于」
@@ -56,11 +56,13 @@ private:
     ChipQueryPage *m_chipPage = nullptr;
 
     // 关于页：开机启动、每日数据录入通知、每日更新通知
-    QCheckBox *m_chkAutoRun = nullptr;
-    QCheckBox *m_chkDailyNotify = nullptr;
+    NdCheckBox *m_chkAutoRun = nullptr;
+    NdCheckBox *m_chkDailyNotify = nullptr;
     QTimeEdit *m_edtNotifyTime = nullptr;
-    QCheckBox *m_chkUpdateNotify = nullptr;
+    NdCheckBox *m_chkUpdateNotify = nullptr;
     QTimeEdit *m_edtUpdateTime = nullptr;
+    NdCheckBox *m_chkTechNotify = nullptr;
+    QTimeEdit *m_edtTechTime = nullptr;
 };
 
 #endif // TOOLSPAGE_H

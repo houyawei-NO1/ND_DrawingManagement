@@ -1,5 +1,6 @@
 #include "chipquerypage.h"
 #include "db/databasemanager.h"
+#include "server/remoteapiclient.h"
 #include "ui/ndmessagebox.h"
 #include "roundedmenu.h"
 
@@ -72,6 +73,15 @@ ChipQueryPage::ChipQueryPage(QWidget *parent) : QWidget(parent)
 
 void ChipQueryPage::refresh()
 {
+    // 客户端离线时不要发 chipHardwares/chipModelDict/chip_query 三次同步 HTTP；
+    // 否则未登录点「工具」会卡三个 8 秒超时。
+    if (!DatabaseManager::isServer() && !RemoteApiClient::instance().reachable()) {
+        m_table->setRowCount(0);
+        if (m_lblResult)
+            m_lblResult->setText(QStringLiteral("尚未连接服务器，芯片查询暂不可用"));
+        if (m_lblSummary) m_lblSummary->clear();
+        return;
+    }
     // 字典不常变，只在首次（或上次离线没取到）时拉一次，减少客户端请求
     if (m_dict.isEmpty())
         refreshDict();

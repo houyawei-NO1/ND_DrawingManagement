@@ -549,13 +549,25 @@ bool RemoteApiClient::updateQuantities(int productId, int qty, int minQty, int m
     return !writeAction(QStringLiteral("update_quantities"), args, err).isEmpty();
 }
 
-bool RemoteApiClient::addQtyLog(int productId, int qty, const QDate &date, QString *err)
+bool RemoteApiClient::addQtyLog(int productId, int qty, const QDate &date, QString *err,
+                                bool logOp)
 {
     QJsonObject args;
     args[QStringLiteral("id")] = productId;
     args[QStringLiteral("qty")] = qty;
     args[QStringLiteral("date")] = date.toString(Qt::ISODate);
+    args[QStringLiteral("log_op")] = logOp;
     return !writeAction(QStringLiteral("add_qty_log"), args, err).isEmpty();
+}
+
+bool RemoteApiClient::addBatchQtyOpLog(const QDate &date, int qtyCount, int zeroCount,
+                                       QString *err)
+{
+    QJsonObject args;
+    args[QStringLiteral("date")] = date.toString(Qt::ISODate);
+    args[QStringLiteral("qty_count")] = qtyCount;
+    args[QStringLiteral("zero_count")] = zeroCount;
+    return !writeAction(QStringLiteral("add_batch_qty_log"), args, err).isEmpty();
 }
 
 QList<QtyLog> RemoteApiClient::qtyLogsOf(int productId, QString *err) const
@@ -601,6 +613,57 @@ int RemoteApiClient::qtyLogForDate(int productId, const QDate &date) const
     if (res.isEmpty())
         return -1;
     return res.value(QStringLiteral("qty")).toInt(-1);
+}
+
+bool RemoteApiClient::setBatchQtyDate(const QDate &date, QString *err)
+{
+    QJsonObject args;
+    args[QStringLiteral("date")] = date.toString(Qt::ISODate);
+    return !writeAction(QStringLiteral("set_batch_qty_date"), args, err).isEmpty();
+}
+
+QList<Product> RemoteApiClient::qtyProductsMissingForDate(const QDate &date,
+                                                          const QList<int> &presentIds) const
+{
+    QJsonObject args;
+    args[QStringLiteral("date")] = date.toString(Qt::ISODate);
+    QJsonArray ids;
+    for (int id : presentIds) ids.append(id);
+    args[QStringLiteral("present_ids")] = ids;
+    const QJsonObject res = readAction(QStringLiteral("list_missing_qty_products"), args, nullptr);
+    QList<Product> out;
+    for (const QJsonValue &v : res.value(QStringLiteral("items")).toArray()) {
+        const QJsonObject o = v.toObject();
+        Product p;
+        p.id = o.value(QStringLiteral("id")).toInt(-1);
+        p.category = o.value(QStringLiteral("category")).toString();
+        p.materialCode = o.value(QStringLiteral("material_code")).toString();
+        p.name = o.value(QStringLiteral("name")).toString();
+        p.model = o.value(QStringLiteral("model")).toString();
+        p.qty = o.value(QStringLiteral("qty")).toInt();
+        p.minQty = o.value(QStringLiteral("min_qty")).toInt();
+        p.maxQty = o.value(QStringLiteral("max_qty")).toInt();
+        out.append(p);
+    }
+    return out;
+}
+
+QJsonArray RemoteApiClient::techQuery(const QString &kind, const QJsonObject &args,
+                                      QString *err) const
+{
+    QJsonObject request;
+    request[QStringLiteral("kind")] = kind;
+    request[QStringLiteral("args")] = args;
+    const QJsonObject res = readAction(QStringLiteral("tech_query"), request, err);
+    return res.value(QStringLiteral("items")).toArray();
+}
+
+bool RemoteApiClient::techWrite(const QString &kind, const QJsonObject &args, QString *err)
+{
+    QJsonObject request;
+    request[QStringLiteral("kind")] = kind;
+    request[QStringLiteral("args")] = args;
+    return !writeAction(QStringLiteral("tech_write"), request, err).isEmpty();
 }
 
 bool RemoteApiClient::addDrawing(int productId, const QString &srcFile, int dtype,
@@ -889,6 +952,88 @@ QList<CutBatch> RemoteApiClient::cutBatches(QString *err) const
     return out;
 }
 
+QList<CutPlan> RemoteApiClient::cutPlans(QString *err) const
+{
+    const QJsonObject res = readAction(QStringLiteral("cut_query"),
+        QJsonObject{{QStringLiteral("what"), QStringLiteral("plans")}}, err);
+    QList<CutPlan> out;
+    for (const QJsonValue &v : res.value(QStringLiteral("items")).toArray())
+        out.append(CutPlan::fromJson(v.toObject()));
+    return out;
+}
+
+int RemoteApiClient::cutCreatePlan(int harnessId, const QString &planDate, const QString &creator,
+                                   QString *err, int quantity)
+{
+    QJsonObject args;
+    args[QStringLiteral("op")] = QStringLiteral("create_plan");
+    args[QStringLiteral("harnessId")] = harnessId;
+    args[QStringLiteral("planDate")] = planDate;
+    args[QStringLiteral("creator")] = creator;
+    args[QStringLiteral("quantity")] = quantity > 0 ? quantity : 1;
+    const QJsonObject res = writeAction(QStringLiteral("cut_write"), args, err);
+    if (res.isEmpty()) return -1;
+    return res.value(QStringLiteral("id")).toInt(-1);
+}
+
+bool RemoteApiClient::cutDeletePlan(int planId, QString *err)
+{
+    QJsonObject args;
+    args[QStringLiteral("op")] = QStringLiteral("delete_plan");
+    args[QStringLiteral("planId")] = planId;
+    return !writeAction(QStringLiteral("cut_write"), args, err).isEmpty();
+}
+
+bool RemoteApiClient::cutSetPlanDispatching(int planId, bool on, QString *err)
+{
+    QJsonObject args;
+    args[QStringLiteral("op")] = QStringLiteral("set_plan_dispatching");
+    args[QStringLiteral("planId")] = planId;
+    args[QStringLiteral("on")] = on;
+    return !writeAction(QStringLiteral("cut_write"), args, err).isEmpty();
+}
+
+bool RemoteApiClient::cutSetPlanQuantity(int planId, int quantity, QString *err)
+{
+    QJsonObject args;
+    args[QStringLiteral("op")] = QStringLiteral("set_plan_quantity");
+    args[QStringLiteral("planId")] = planId;
+    args[QStringLiteral("quantity")] = quantity;
+    return !writeAction(QStringLiteral("cut_write"), args, err).isEmpty();
+}
+
+bool RemoteApiClient::cutPlanDispatchPreview(QList<CutTask> *tasks, int *fixedCount,
+                                             int *balancedCount, QString *err,
+                                             const QList<int> &allowedMachineIds,
+                                             const QStringList &enabledFields)
+{
+    QJsonArray mids;
+    for (int id : allowedMachineIds) mids.append(id);
+    QJsonArray fields;
+    for (const QString &f : enabledFields) fields.append(f);
+    const QJsonObject res = readAction(QStringLiteral("cut_query"),
+        QJsonObject{{QStringLiteral("what"), QStringLiteral("plan_preview_dispatch")},
+                    {QStringLiteral("machineIds"), mids},
+                    {QStringLiteral("ruleFields"), fields}}, err);
+    if (res.isEmpty()) return false;
+    if (fixedCount) *fixedCount = res.value(QStringLiteral("fixedCount")).toInt();
+    if (balancedCount) *balancedCount = res.value(QStringLiteral("balancedCount")).toInt();
+    if (tasks) tasks->clear();
+    for (const QJsonValue &v : res.value(QStringLiteral("items")).toArray())
+        if (tasks) tasks->append(CutTask::fromJson(v.toObject()));
+    return true;
+}
+
+bool RemoteApiClient::cutCommitPlanDispatch(const QList<CutAssign> &assigns, QString *err)
+{
+    QJsonObject args;
+    args[QStringLiteral("op")] = QStringLiteral("commit_plan_dispatch");
+    QJsonArray arr;
+    for (const CutAssign &a : assigns) arr.append(a.toJson());
+    args[QStringLiteral("assigns")] = arr;
+    return !writeAction(QStringLiteral("cut_write"), args, err).isEmpty();
+}
+
 QList<CutItem> RemoteApiClient::cutItems(int batchId, QString *err) const
 {
     QJsonObject args;
@@ -1039,14 +1184,23 @@ bool RemoteApiClient::cutRetask(int taskId, int machineId, QString *err)
     return !writeAction(QStringLiteral("cut_write"), args, err).isEmpty();
 }
 
+bool RemoteApiClient::cutReopenTask(int taskId, QString *err)
+{
+    QJsonObject args;
+    args[QStringLiteral("op")] = QStringLiteral("reopen_task");
+    args[QStringLiteral("taskId")] = taskId;
+    return !writeAction(QStringLiteral("cut_write"), args, err).isEmpty();
+}
+
 QList<CutTask> RemoteApiClient::cutTasks(int batchId, int machineId, const QString &status,
-                                         QString *err) const
+                                         QString *err, int planId) const
 {
     QJsonObject args;
     args[QStringLiteral("what")] = QStringLiteral("tasks");
     args[QStringLiteral("batchId")] = batchId;
     args[QStringLiteral("machineId")] = machineId;
     args[QStringLiteral("status")] = status;
+    args[QStringLiteral("planId")] = planId;
     const QJsonObject res = readAction(QStringLiteral("cut_query"), args, err);
     QList<CutTask> out;
     for (const QJsonValue &v : res.value(QStringLiteral("items")).toArray())

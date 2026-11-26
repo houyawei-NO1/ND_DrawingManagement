@@ -1,6 +1,7 @@
 #include "databasemanager.h"
 #include "server/remoteapiclient.h"
 #include <QSqlQuery>
+#include <QSqlRecord>
 #include <QSqlError>
 #include <QThread>
 #include <QVariant>
@@ -19,6 +20,7 @@
 #include <QHash>
 #include <QRegularExpression>
 #include <QSet>
+#include <QMutex>
 #include <QMap>
 #include "util/xlsreader.h"
 #include "util/moldtypes.h"
@@ -72,6 +74,35 @@ void DatabaseManager::writeStorageRoot(const QString &root)
     QSettings s;
     s.setValue(QStringLiteral("storage/root"), QDir::cleanPath(root));
     s.sync();
+}
+
+bool DatabaseManager::localDatabaseReady(QString *err)
+{
+    if (!isServer())
+        return true;
+
+    const auto fail = [err](const QString &text) {
+        if (err) *err = text;
+        return false;
+    };
+
+    QString root = readStorageRoot();
+    if (!QDir().mkpath(root) || !QFileInfo(root).isWritable())
+        root = defaultStorageRoot();
+    if (!QDir().mkpath(root) || !QFileInfo(root).isWritable())
+        return fail(QStringLiteral("工作路径不可创建或不可写：%1").arg(root));
+
+    const QString dbDir = QDir::cleanPath(root + QStringLiteral("/数据库"));
+    if (!QDir().mkpath(dbDir) || !QFileInfo(dbDir).isWritable())
+        return fail(QStringLiteral("数据库目录不可创建或不可写：%1").arg(dbDir));
+
+    const QString dbPath = QDir::cleanPath(dbDir + QStringLiteral("/nd_drawings.db"));
+    if (QFileInfo::exists(dbPath) && !QFileInfo(dbPath).isWritable())
+        return fail(QStringLiteral("数据库文件不可写：%1").arg(dbPath));
+    // 已保存为服务器但没有明确工作路径、默认位置也没有数据库时，通常是新电脑误选了服务器。
+    if (!QSettings().contains(QStringLiteral("storage/root")) && !QFileInfo::exists(dbPath))
+        return fail(QStringLiteral("尚未配置服务器工作路径，默认位置也没有数据库；请确认本机角色。"));
+    return true;
 }
 
 // ---- 服务器 / 客户端角色（本机 QSettings 配置）----
@@ -144,9 +175,8 @@ bool DatabaseManager::init()
         m_storageRoot.clear();
         m_dbDir.clear();
         RemoteApiClient::instance().configure(serverHost(), serverPort());
-        QString err;
-        RemoteApiClient::instance().ping(&err); // 连不上也允许启动，界面显示空列表，服务器恢复后即可刷新
-        if (!err.isEmpty()) qWarning() << "client ping failed:" << err;
+        // 不要在这里 ping：init() 在 MainWindow show 之前执行，同步 QEventLoop 会卡住首帧。
+        // 首轮探测统一由 MainWindow::startInitialLoad() 在窗口首帧绘制后执行。
         return true;
     }
 
@@ -175,6 +205,11 @@ bool DatabaseManager::init()
         migrateOne(oldDb + QStringLiteral("-shm"), newDb + QStringLiteral("-shm"));
         QDir().rmdir(QCoreApplication::applicationDirPath() + QStringLiteral("/data"));
     }
+
+    // 启动失败后可能重新选择角色再初始化：先释放旧的默认连接，避免重复连接名。
+    const QString connName = QLatin1String(QSqlDatabase::defaultConnection);
+    if (QSqlDatabase::contains(connName))
+        QSqlDatabase::removeDatabase(connName);
 
     m_db = QSqlDatabase::addDatabase("QSQLITE");
     m_db.setDatabaseName(newDb);
@@ -238,6 +273,493 @@ void DatabaseManager::syncStoredRoot()
 }
 
 // 用 SQLite 自身的 VACUUM INTO 生成一致性快照；旧版本 SQLite 不支持时回退为文件复制
+QJsonArray DatabaseManager::techQuery(const QString &kind, const QJsonObject &args,
+                                      QString *err)
+{
+    if (err) err->clear();
+    if (!isServer())
+        return RemoteApiClient::instance().techQuery(kind, args, err);
+    if (!m_db.isOpen()) {
+        if (err) *err = QStringLiteral("数据库未打开");
+        return QJsonArray();
+    }
+
+    const auto rowJson = [](const QSqlQuery &q) {
+        QJsonObject o;
+        const QSqlRecord rec = q.record();
+        for (int i = 0; i < rec.count(); ++i)
+            o[rec.fieldName(i)] = QJsonValue::fromVariant(q.value(i));
+        return o;
+    };
+
+    QString sql;
+    int projectId = args.value(QStringLiteral("project_id")).toInt(-1);
+    if (kind == QLatin1String("list_confirms")) {
+        sql = QStringLiteral("SELECT * FROM tech_confirm ORDER BY record_date DESC,id DESC");
+    } else if (kind == QLatin1String("list_notices")) {
+        sql = QStringLiteral("SELECT * FROM tech_notice ORDER BY record_date DESC,id DESC");
+    } else if (kind == QLatin1String("list_projects")) {
+        sql = QStringLiteral("SELECT * FROM tech_project ORDER BY id DESC");
+    } else if (kind == QLatin1String("list_items")) {
+        sql = QStringLiteral("SELECT * FROM tech_project_item WHERE project_id=? ORDER BY item_date DESC,id DESC");
+    } else if (kind == QLatin1String("list_progress")) {
+        sql = QStringLiteral("SELECT * FROM tech_project_progress WHERE project_id=? ORDER BY record_date DESC,id DESC");
+    } else if (kind == QLatin1String("list_issues")) {
+        sql = QStringLiteral("SELECT * FROM tech_project_issue WHERE project_id=? ORDER BY found_date DESC,id DESC");
+    } else if (kind == QLatin1String("list_plans")) {
+        sql = QStringLiteral("SELECT * FROM tech_project_plan WHERE project_id=? ORDER BY sort_no,id");
+    } else if (kind == QLatin1String("list_plan_logs")) {
+        sql = QStringLiteral("SELECT * FROM tech_project_plan_log WHERE plan_id=? ORDER BY id DESC");
+    } else if (kind == QLatin1String("list_due_plans")) {
+        sql = QStringLiteral(
+            "SELECT p.*,pr.project_name FROM tech_project_plan p "
+            "JOIN tech_project pr ON pr.id=p.project_id "
+            "WHERE p.status<>'完成' AND p.planned_date<>'' AND date(p.planned_date)<=date('now') "
+            "ORDER BY p.planned_date,pr.project_name");
+    } else if (kind == QLatin1String("list_due_issues")) {
+        sql = QStringLiteral(
+            "SELECT i.*,pr.project_name FROM tech_project_issue i "
+            "JOIN tech_project pr ON pr.id=i.project_id "
+            "WHERE i.status NOT IN ('已解决','关闭') AND i.due_date<>'' "
+            "AND date(i.due_date)<=date('now') ORDER BY i.due_date,pr.project_name");
+    } else {
+        if (err) *err = QStringLiteral("未知技术查询：%1").arg(kind);
+        return QJsonArray();
+    }
+
+    QSqlQuery q(m_db);
+    q.prepare(sql);
+    if (kind == QLatin1String("list_items") || kind == QLatin1String("list_progress")
+        || kind == QLatin1String("list_issues") || kind == QLatin1String("list_plans"))
+        q.addBindValue(projectId);
+    else if (kind == QLatin1String("list_plan_logs"))
+        q.addBindValue(args.value(QStringLiteral("plan_id")).toInt(-1));
+    if (!q.exec()) {
+        if (err) *err = q.lastError().text();
+        return QJsonArray();
+    }
+    QJsonArray out;
+    while (q.next())
+        out.append(rowJson(q));
+    return out;
+}
+
+bool DatabaseManager::techWrite(const QString &kind, const QJsonObject &args, QString *err)
+{
+    if (err) err->clear();
+    if (!isServer())
+        return RemoteApiClient::instance().techWrite(kind, args, err);
+    if (!m_db.isOpen()) {
+        if (err) *err = QStringLiteral("数据库未打开");
+        return false;
+    }
+
+    const QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
+    const auto str = [&args](const QString &key, const QString &def = QString()) {
+        const QJsonValue v = args.value(key);
+        return (v.isUndefined() || v.isNull()) ? def : v.toString();
+    };
+    const auto num = [&args](const QString &key, int def = 0) {
+        return args.value(key).toInt(def);
+    };
+    const auto fail = [err](const QString &text) {
+        if (err) *err = text;
+        return false;
+    };
+
+    auto saveRow = [&](const QString &table, const QStringList &cols,
+                       const QString &action, const QString &name) -> bool {
+        const int id = num(QStringLiteral("id"));
+        QStringList fields;
+        QVariantList vals;
+        for (const QString &c : cols) {
+            fields << c + QStringLiteral("=?");
+            vals << args.value(c).toVariant();
+        }
+        QSqlQuery q(m_db);
+        bool ok = false;
+        if (id > 0) {
+            QString sql = QStringLiteral("UPDATE %1 SET ").arg(table)
+                + fields.join(QStringLiteral(",")) + QStringLiteral(",updated_at=? WHERE id=?");
+            q.prepare(sql);
+            for (const QVariant &v : vals) q.addBindValue(v);
+            q.addBindValue(now);
+            q.addBindValue(id);
+            ok = q.exec();
+        } else {
+            QStringList placeholders;
+            for (int i = 0; i < cols.size(); ++i)
+                placeholders << QStringLiteral("?");
+            QString sql = QStringLiteral("INSERT INTO %1(").arg(table)
+                + cols.join(QStringLiteral(",")) + QStringLiteral(",created_at,updated_at) VALUES(")
+                + placeholders.join(QStringLiteral(","))
+                + QStringLiteral(",?,?)");
+            q.prepare(sql);
+            for (const QVariant &v : vals) q.addBindValue(v);
+            q.addBindValue(now);
+            q.addBindValue(now);
+            ok = q.exec();
+        }
+        if (!ok)
+            return fail(q.lastError().text());
+
+        QJsonArray rows;
+        rows.append(opRow(QStringLiteral("记录"),
+                          id > 0 ? QString::number(id) : QStringLiteral("（新增）"),
+                          id > 0 ? QString::number(id) : QString::number(q.lastInsertId().toInt())));
+        addOpLog(action, QString(), name, opRowsJson(rows));
+        return true;
+    };
+
+    auto deleteRow = [&](const QString &table, const QString &action, const QString &name) -> bool {
+        const int id = num(QStringLiteral("id"));
+        if (id <= 0) return fail(QStringLiteral("缺少记录 id"));
+        QSqlQuery q(m_db);
+        q.prepare(QStringLiteral("DELETE FROM %1 WHERE id=?").arg(table));
+        q.addBindValue(id);
+        if (!q.exec()) return fail(q.lastError().text());
+        QJsonArray rows;
+        rows.append(opRow(QStringLiteral("记录"), QString::number(id), QStringLiteral("（已删除）")));
+        addOpLog(action, QString(), name, opRowsJson(rows));
+        return true;
+    };
+
+    if (kind == QLatin1String("save_confirm"))
+        return saveRow(QStringLiteral("tech_confirm"),
+                       {QStringLiteral("record_date"), QStringLiteral("person_name"),
+                        QStringLiteral("summary"), QStringLiteral("details"),
+                        QStringLiteral("our_reply"), QStringLiteral("status")},
+                       num(QStringLiteral("id")) > 0 ? QStringLiteral("修改技术确认")
+                                                     : QStringLiteral("新增技术确认"),
+                       str(QStringLiteral("person_name")));
+    if (kind == QLatin1String("delete_confirm"))
+        return deleteRow(QStringLiteral("tech_confirm"), QStringLiteral("删除技术确认"),
+                         str(QStringLiteral("person_name")));
+    if (kind == QLatin1String("save_notice"))
+        return saveRow(QStringLiteral("tech_notice"),
+                       {QStringLiteral("record_date"), QStringLiteral("person_name"),
+                        QStringLiteral("product_ids"), QStringLiteral("product_text"),
+                        QStringLiteral("summary"), QStringLiteral("details")},
+                       num(QStringLiteral("id")) > 0 ? QStringLiteral("修改技术通知")
+                                                     : QStringLiteral("新增技术通知"),
+                       str(QStringLiteral("product_text")));
+    if (kind == QLatin1String("delete_notice"))
+        return deleteRow(QStringLiteral("tech_notice"), QStringLiteral("删除技术通知"),
+                         str(QStringLiteral("product_text")));
+    if (kind == QLatin1String("save_project")) {
+        QJsonObject a = args;
+        const QString noPlan = a.value(QStringLiteral("no_plan")).toString();
+        if (noPlan == QStringLiteral("是"))
+            a[QStringLiteral("no_plan")] = true;
+        else if (noPlan == QStringLiteral("否"))
+            a[QStringLiteral("no_plan")] = false;
+        return saveRow(QStringLiteral("tech_project"),
+                       {QStringLiteral("project_name"), QStringLiteral("project_code"),
+                        QStringLiteral("category"), QStringLiteral("owner"),
+                        QStringLiteral("customer"), QStringLiteral("status"),
+                        QStringLiteral("progress"), QStringLiteral("target_date"),
+                        QStringLiteral("no_plan"), QStringLiteral("description")},
+                       num(QStringLiteral("id")) > 0 ? QStringLiteral("修改项目")
+                                                     : QStringLiteral("新增项目"),
+                       str(QStringLiteral("project_name")));
+    }
+    if (kind == QLatin1String("set_project_fold")) {
+        // 只改折叠偏好，不刷 updated_at：手动折叠不算项目动态，不能重置“两个月未更新”计时。
+        const int id = num(QStringLiteral("id"));
+        if (id <= 0) return fail(QStringLiteral("缺少项目 id"));
+        const int state = qBound(0, num(QStringLiteral("fold_state")), 2);
+        QSqlQuery q(m_db);
+        q.prepare(QStringLiteral("UPDATE tech_project SET fold_state=? WHERE id=?"));
+        q.addBindValue(state);
+        q.addBindValue(id);
+        if (!q.exec()) return fail(q.lastError().text());
+        const QString label = state == 1 ? QStringLiteral("折叠")
+                            : state == 2 ? QStringLiteral("移出折叠")
+                                         : QStringLiteral("自动归类");
+        QJsonArray rows;
+        rows.append(opRow(QStringLiteral("折叠状态"), QString(), label));
+        addOpLog(QStringLiteral("项目折叠"), str(QStringLiteral("project_name")),
+                 QStringLiteral("项目 %1").arg(id), opRowsJson(rows));
+        return true;
+    }
+    if (kind == QLatin1String("delete_project")) {
+        const int id = num(QStringLiteral("id"));
+        if (id <= 0) return fail(QStringLiteral("缺少项目 id"));
+        QStringList tables = {QStringLiteral("tech_project_plan_log"),
+                              QStringLiteral("tech_project_plan"),
+                              QStringLiteral("tech_project_issue"),
+                              QStringLiteral("tech_project_progress"),
+                              QStringLiteral("tech_project_item")};
+        for (const QString &t : tables) {
+            QSqlQuery q(m_db);
+            q.prepare(QStringLiteral("DELETE FROM %1 WHERE project_id=?").arg(t));
+            q.addBindValue(id);
+            if (t == QLatin1String("tech_project_plan_log"))
+                q.prepare(QStringLiteral(
+                    "DELETE FROM tech_project_plan_log WHERE plan_id IN "
+                    "(SELECT id FROM tech_project_plan WHERE project_id=?)"));
+            q.addBindValue(id);
+            q.exec();
+        }
+        QSqlQuery q(m_db);
+        q.prepare(QStringLiteral("DELETE FROM tech_project WHERE id=?"));
+        q.addBindValue(id);
+        if (!q.exec()) return fail(q.lastError().text());
+        QJsonArray rows;
+        rows.append(opRow(QStringLiteral("项目"), QString::number(id), QStringLiteral("（已删除）")));
+        addOpLog(QStringLiteral("删除项目"), QString(), str(QStringLiteral("project_name")),
+                 opRowsJson(rows));
+        return true;
+    }
+    if (kind == QLatin1String("save_item"))
+        return saveRow(QStringLiteral("tech_project_item"),
+                       {QStringLiteral("project_id"), QStringLiteral("category"),
+                        QStringLiteral("title"), QStringLiteral("content"),
+                        QStringLiteral("status"), QStringLiteral("owner"),
+                        QStringLiteral("item_date"), QStringLiteral("progress")},
+                       num(QStringLiteral("id")) > 0 ? QStringLiteral("修改项目工作项")
+                                                     : QStringLiteral("新增项目工作项"),
+                       str(QStringLiteral("title")));
+    if (kind == QLatin1String("delete_item"))
+        return deleteRow(QStringLiteral("tech_project_item"), QStringLiteral("删除项目工作项"),
+                         str(QStringLiteral("title")));
+    if (kind == QLatin1String("save_progress")) {
+        const int projectId = num(QStringLiteral("project_id"));
+        const int before = num(QStringLiteral("progress_before"));
+        const int after = num(QStringLiteral("progress_after"));
+        const QString date = str(QStringLiteral("record_date"), QDate::currentDate().toString(Qt::ISODate));
+        QSqlQuery q(m_db);
+        q.prepare(QStringLiteral(
+            "INSERT INTO tech_project_progress(project_id,record_date,category,progress_before,"
+            "progress_after,content,next_action,author,created_at) VALUES(?,?,?,?,?,?,?,?,?)"));
+        q.addBindValue(projectId);
+        q.addBindValue(date);
+        q.addBindValue(str(QStringLiteral("category"), QStringLiteral("综合")));
+        q.addBindValue(before);
+        q.addBindValue(after);
+        q.addBindValue(str(QStringLiteral("content")));
+        q.addBindValue(str(QStringLiteral("next_action")));
+        q.addBindValue(str(QStringLiteral("author"), currentOperator()));
+        q.addBindValue(now);
+        if (!q.exec()) return fail(q.lastError().text());
+        QSqlQuery u(m_db);
+        u.prepare(QStringLiteral("UPDATE tech_project SET progress=?,updated_at=? WHERE id=?"));
+        u.addBindValue(after);
+        u.addBindValue(now);
+        u.addBindValue(projectId);
+        u.exec();
+        QJsonArray rows;
+        rows.append(opRow(QStringLiteral("进度"), QString::number(before) + QStringLiteral("%"),
+                          QString::number(after) + QStringLiteral("%")));
+        rows.append(opRow(QStringLiteral("内容"), QString(), str(QStringLiteral("content"))));
+        addOpLog(QStringLiteral("新增项目进度"), QString(), QString::number(projectId), opRowsJson(rows));
+        return true;
+    }
+    if (kind == QLatin1String("delete_progress"))
+        return deleteRow(QStringLiteral("tech_project_progress"), QStringLiteral("删除项目进度"),
+                         str(QStringLiteral("content")));
+    if (kind == QLatin1String("save_issue"))
+        return saveRow(QStringLiteral("tech_project_issue"),
+                       {QStringLiteral("project_id"), QStringLiteral("issue_type"),
+                        QStringLiteral("title"), QStringLiteral("description"),
+                        QStringLiteral("severity"), QStringLiteral("status"),
+                        QStringLiteral("assignee"), QStringLiteral("found_date"),
+                        QStringLiteral("due_date"), QStringLiteral("solution")},
+                       num(QStringLiteral("id")) > 0 ? QStringLiteral("修改项目问题")
+                                                     : QStringLiteral("新增项目问题"),
+                       str(QStringLiteral("title")));
+    if (kind == QLatin1String("delete_issue"))
+        return deleteRow(QStringLiteral("tech_project_issue"), QStringLiteral("删除项目问题"),
+                         str(QStringLiteral("title")));
+    if (kind == QLatin1String("save_plan")) {
+        const int id = num(QStringLiteral("id"));
+        const int projectId = num(QStringLiteral("project_id"));
+        const QString planned = str(QStringLiteral("planned_date"));
+        QSqlQuery q(m_db);
+        if (id > 0) {
+            q.prepare(QStringLiteral(
+                "UPDATE tech_project_plan SET node_name=?,planned_date=?,planned_progress=?,"
+                "status=?,delay_days=?,delay_reason=?,sort_no=?,updated_at=? WHERE id=?"));
+            q.addBindValue(str(QStringLiteral("node_name")));
+            q.addBindValue(planned);
+            q.addBindValue(num(QStringLiteral("planned_progress")));
+            q.addBindValue(str(QStringLiteral("status"), QStringLiteral("待办")));
+            q.addBindValue(num(QStringLiteral("delay_days")));
+            q.addBindValue(str(QStringLiteral("delay_reason")));
+            q.addBindValue(num(QStringLiteral("sort_no")));
+            q.addBindValue(now);
+            q.addBindValue(id);
+        } else {
+            QSqlQuery maxQ(m_db);
+            int sortNo = 1;
+            if (maxQ.exec(QStringLiteral(
+                    "SELECT COALESCE(MAX(sort_no),0)+1 FROM tech_project_plan WHERE project_id=?")
+                          .arg(projectId))) {
+                maxQ.addBindValue(projectId);
+                if (maxQ.next()) sortNo = maxQ.value(0).toInt();
+            }
+            q.prepare(QStringLiteral(
+                "INSERT INTO tech_project_plan(project_id,node_name,original_date,planned_date,"
+                "planned_progress,status,sort_no,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)"));
+            q.addBindValue(projectId);
+            q.addBindValue(str(QStringLiteral("node_name")));
+            q.addBindValue(planned);
+            q.addBindValue(planned);
+            q.addBindValue(num(QStringLiteral("planned_progress")));
+            q.addBindValue(str(QStringLiteral("status"), QStringLiteral("待办")));
+            q.addBindValue(sortNo);
+            q.addBindValue(now);
+            q.addBindValue(now);
+        }
+        if (!q.exec()) return fail(q.lastError().text());
+        QJsonArray rows;
+        rows.append(opRow(QStringLiteral("节点"), QString(), str(QStringLiteral("node_name"))));
+        rows.append(opRow(QStringLiteral("计划日期"), QString(), planned));
+        addOpLog(id > 0 ? QStringLiteral("修改项目计划") : QStringLiteral("新增项目计划"),
+                 QString(), QString::number(projectId), opRowsJson(rows));
+        return true;
+    }
+    if (kind == QLatin1String("delete_plan")) {
+        const int id = num(QStringLiteral("id"));
+        QSqlQuery log(m_db);
+        log.prepare(QStringLiteral("DELETE FROM tech_project_plan_log WHERE plan_id=?"));
+        log.addBindValue(id);
+        log.exec();
+        return deleteRow(QStringLiteral("tech_project_plan"), QStringLiteral("删除项目计划"),
+                         str(QStringLiteral("node_name")));
+    }
+    if (kind == QLatin1String("complete_plan")) {
+        const int id = num(QStringLiteral("id"));
+        const QString done = str(QStringLiteral("completed_date"), QDate::currentDate().toString(Qt::ISODate));
+        QSqlQuery q(m_db);
+        q.prepare(QStringLiteral(
+            "UPDATE tech_project_plan SET status='完成',completed_date=?,updated_at=? WHERE id=?"));
+        q.addBindValue(done);
+        q.addBindValue(now);
+        q.addBindValue(id);
+        if (!q.exec()) return fail(q.lastError().text());
+        QSqlQuery log(m_db);
+        log.prepare(QStringLiteral(
+            "INSERT INTO tech_project_plan_log(plan_id,change_type,old_date,new_date,delay_days,reason,changed_at,operator)"
+            " VALUES(?,?,?,?,?,?,?,?)"));
+        log.addBindValue(id);
+        log.addBindValue(QStringLiteral("完成"));
+        log.addBindValue(str(QStringLiteral("planned_date")));
+        log.addBindValue(done);
+        log.addBindValue(0);
+        log.addBindValue(QString());
+        log.addBindValue(now);
+        log.addBindValue(currentOperator());
+        log.exec();
+        QJsonArray rows;
+        rows.append(opRow(QStringLiteral("节点"), QString(), str(QStringLiteral("node_name"))));
+        rows.append(opRow(QStringLiteral("完成日期"), QString(), done));
+        addOpLog(QStringLiteral("项目计划完成"), QString(), str(QStringLiteral("node_name")),
+                 opRowsJson(rows));
+        return true;
+    }
+    if (kind == QLatin1String("delay_plan")) {
+        const int id = num(QStringLiteral("id"));
+        const int projectId = num(QStringLiteral("project_id"));
+        const int days = num(QStringLiteral("delay_days"));
+        const QString reason = str(QStringLiteral("delay_reason")).trimmed();
+        if (days <= 0) return fail(QStringLiteral("推迟天数必须大于 0"));
+        if (reason.isEmpty()) return fail(QStringLiteral("推迟原因必填"));
+
+        QSqlQuery cur(m_db);
+        cur.prepare(QStringLiteral(
+            "SELECT planned_date,sort_no,node_name FROM tech_project_plan WHERE id=?"));
+        cur.addBindValue(id);
+        if (!cur.exec() || !cur.next()) return fail(QStringLiteral("未找到计划节点"));
+        const QString oldDate = cur.value(0).toString();
+        const int sortNo = cur.value(1).toInt();
+        const QString nodeName = cur.value(2).toString();
+        const QDate planned = QDate::fromString(oldDate, Qt::ISODate);
+        const QString newDate = (planned.isValid() ? planned.addDays(days) : QDate::currentDate().addDays(days))
+                                    .toString(Qt::ISODate);
+
+        m_db.transaction();
+        QSqlQuery q(m_db);
+        q.prepare(QStringLiteral(
+            "UPDATE tech_project_plan SET planned_date=?,status='延期',delay_days=delay_days+?,"
+            "delay_reason=?,updated_at=? WHERE id=?"));
+        q.addBindValue(newDate);
+        q.addBindValue(days);
+        q.addBindValue(reason);
+        q.addBindValue(now);
+        q.addBindValue(id);
+        if (!q.exec()) { m_db.rollback(); return fail(q.lastError().text()); }
+
+        QSqlQuery later(m_db);
+        later.prepare(QStringLiteral(
+            "SELECT id,planned_date,node_name FROM tech_project_plan "
+            "WHERE project_id=? AND status<>'完成' AND (sort_no>? OR (sort_no=? AND id>?)) "
+            "ORDER BY sort_no,id"));
+        later.addBindValue(projectId);
+        later.addBindValue(sortNo);
+        later.addBindValue(sortNo);
+        later.addBindValue(id);
+        if (!later.exec()) { m_db.rollback(); return fail(later.lastError().text()); }
+        struct Later { int id; QString date; QString name; };
+        QList<Later> laterRows;
+        while (later.next())
+            laterRows.append({later.value(0).toInt(), later.value(1).toString(), later.value(2).toString()});
+        for (const Later &l : laterRows) {
+            const QDate d = QDate::fromString(l.date, Qt::ISODate);
+            const QString shifted = (d.isValid() ? d.addDays(days) : QDate::currentDate().addDays(days))
+                                        .toString(Qt::ISODate);
+            QSqlQuery u(m_db);
+            u.prepare(QStringLiteral(
+                "UPDATE tech_project_plan SET planned_date=?,status='延期',delay_days=delay_days+?,"
+                "delay_reason=?,updated_at=? WHERE id=?"));
+            u.addBindValue(shifted);
+            u.addBindValue(days);
+            u.addBindValue(QStringLiteral("随前序节点 %1 顺延 %2 天").arg(nodeName).arg(days));
+            u.addBindValue(now);
+            u.addBindValue(l.id);
+            u.exec();
+            QSqlQuery lg(m_db);
+            lg.prepare(QStringLiteral(
+                "INSERT INTO tech_project_plan_log(plan_id,change_type,old_date,new_date,delay_days,reason,changed_at,operator)"
+                " VALUES(?,?,?,?,?,?,?,?)"));
+            lg.addBindValue(l.id);
+            lg.addBindValue(QStringLiteral("顺延"));
+            lg.addBindValue(l.date);
+            lg.addBindValue(shifted);
+            lg.addBindValue(days);
+            lg.addBindValue(QStringLiteral("随前序节点顺延"));
+            lg.addBindValue(now);
+            lg.addBindValue(currentOperator());
+            lg.exec();
+        }
+        QSqlQuery lg(m_db);
+        lg.prepare(QStringLiteral(
+            "INSERT INTO tech_project_plan_log(plan_id,change_type,old_date,new_date,delay_days,reason,changed_at,operator)"
+            " VALUES(?,?,?,?,?,?,?,?)"));
+        lg.addBindValue(id);
+        lg.addBindValue(QStringLiteral("推迟"));
+        lg.addBindValue(oldDate);
+        lg.addBindValue(newDate);
+        lg.addBindValue(days);
+        lg.addBindValue(reason);
+        lg.addBindValue(now);
+        lg.addBindValue(currentOperator());
+        lg.exec();
+        m_db.commit();
+
+        QJsonArray rows;
+        rows.append(opRow(QStringLiteral("节点"), QString(), nodeName));
+        rows.append(opRow(QStringLiteral("原计划"), oldDate, newDate));
+        rows.append(opRow(QStringLiteral("推迟天数"), QString(), QString::number(days)));
+        rows.append(opRow(QStringLiteral("后续顺延"), QString(), QString::number(laterRows.size())));
+        rows.append(opRow(QStringLiteral("原因"), QString(), reason));
+        addOpLog(QStringLiteral("项目计划推迟"), QString(), nodeName, opRowsJson(rows));
+        return true;
+    }
+
+    return fail(QStringLiteral("未知技术写操作：%1").arg(kind));
+}
+
 bool DatabaseManager::backupDatabase(const QString &dstPath, QString *err) const
 {
     const QString src = databaseFilePath();
@@ -581,6 +1103,34 @@ void DatabaseManager::createTables()
         " quantity INTEGER DEFAULT 1, done_qty INTEGER DEFAULT 0, status INTEGER DEFAULT 0,"
         " operator TEXT, created_at TEXT, finished_at TEXT)"));
     q.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_cut_task_machine ON cut_task(machine_id,status)"));
+    // 老库补列：任务归属计划（0=计划表功能前的旧任务）
+    {
+        QSqlQuery col(m_db);
+        if (col.exec(QStringLiteral("SELECT plan_id FROM cut_task LIMIT 1"))) {
+            // 已存在
+        } else {
+            QSqlQuery alter(m_db);
+            alter.exec(QStringLiteral("ALTER TABLE cut_task ADD COLUMN plan_id INTEGER DEFAULT 0"));
+        }
+        col.finish();
+    }
+    // 生产计划：由已导入线束（母版）创建，型号+日期标识；多个可同时派工中
+    q.exec(QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS cut_plan("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " harness_id INTEGER NOT NULL, name TEXT, plan_date TEXT,"
+        " dispatching INTEGER DEFAULT 0, creator TEXT, created_at TEXT,"
+        " total_rows INTEGER DEFAULT 0, quantity INTEGER DEFAULT 1)"));
+    // 已存在的库补列：每条任务数量（默认 1 根）
+    {
+        QSqlQuery col(m_db);
+        if (!col.exec(QStringLiteral("SELECT quantity FROM cut_plan LIMIT 1"))) {
+            QSqlQuery alter(m_db);
+            alter.exec(QStringLiteral("ALTER TABLE cut_plan ADD COLUMN quantity INTEGER DEFAULT 1"));
+        }
+        col.finish();
+    }
+    q.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_cut_plan_dispatch ON cut_plan(dispatching)"));
     q.exec(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS cut_machine("
         " id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -642,7 +1192,56 @@ void DatabaseManager::createTables()
             ins.exec();
         }
     }
+    // ===== 技术板块：技术确认 / 技术通知 / 项目管理 =====
+    q.exec(QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS tech_confirm("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT, record_date TEXT, person_name TEXT,"
+        " summary TEXT, details TEXT, our_reply TEXT, status TEXT,"
+        " created_at TEXT, updated_at TEXT)"));
+    q.exec(QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS tech_notice("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT, record_date TEXT, person_name TEXT,"
+        " product_ids TEXT, product_text TEXT, summary TEXT, details TEXT,"
+        " created_at TEXT, updated_at TEXT)"));
+    q.exec(QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS tech_project("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT, project_name TEXT, project_code TEXT,"
+        " category TEXT, owner TEXT, customer TEXT, status TEXT, progress INTEGER DEFAULT 0,"
+        " target_date TEXT, no_plan INTEGER DEFAULT 0, description TEXT,"
+        " created_at TEXT, updated_at TEXT, fold_state INTEGER NOT NULL DEFAULT 0)"));
+    q.exec(QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS tech_project_item("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER, category TEXT,"
+        " title TEXT, content TEXT, status TEXT, owner TEXT, item_date TEXT,"
+        " progress INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT)"));
+    q.exec(QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS tech_project_progress("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER, record_date TEXT,"
+        " category TEXT, progress_before INTEGER, progress_after INTEGER,"
+        " content TEXT, next_action TEXT, author TEXT, created_at TEXT)"));
+    q.exec(QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS tech_project_issue("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER, issue_type TEXT,"
+        " title TEXT, description TEXT, severity TEXT, status TEXT, assignee TEXT,"
+        " found_date TEXT, due_date TEXT, solution TEXT, created_at TEXT, updated_at TEXT)"));
+    q.exec(QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS tech_project_plan("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER, node_name TEXT,"
+        " original_date TEXT, planned_date TEXT, planned_progress INTEGER DEFAULT 0,"
+        " status TEXT, completed_date TEXT, delay_days INTEGER DEFAULT 0,"
+        " delay_reason TEXT, sort_no INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT)"));
+    q.exec(QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS tech_project_plan_log("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id INTEGER, change_type TEXT,"
+        " old_date TEXT, new_date TEXT, delay_days INTEGER DEFAULT 0, reason TEXT,"
+        " changed_at TEXT, operator TEXT)"));
+    q.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_tech_item_project ON tech_project_item(project_id)"));
+    q.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_tech_progress_project ON tech_project_progress(project_id)"));
+    q.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_tech_issue_project ON tech_project_issue(project_id)"));
+    q.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_tech_plan_project ON tech_project_plan(project_id)"));
+
     ensureProductColumns();
+    ensureTechProjectColumns();
 }
 
 // ==================== ERP 库存档案 ====================
@@ -935,6 +1534,88 @@ bool DatabaseManager::addOpLog(const QString &action, const QString &model,
     return q.exec();
 }
 
+bool DatabaseManager::addOpLogOncePerDay(const QString &action, const QString &name,
+                                         const QString &oper, const QString &detail)
+{
+    if (!m_db.isOpen())
+        return false;
+
+    const QDate today = QDate::currentDate();
+    const QString dayStart = today.toString(Qt::ISODate);
+    const QString dayEnd = today.addDays(1).toString(Qt::ISODate);
+
+    static QMutex dailyLogMutex;
+    // 每类每天仍只保留一条连接日志，但用最新一次的连接信息刷新该行，
+    // 这样列表里能直接看到当前 IP / 账号，同时不会按 IP 拆成多条。
+    static QHash<QString, QString> loggedToday;
+    QMutexLocker lock(&dailyLogMutex);
+    const QString key = dayStart + QStringLiteral("|") + action + QStringLiteral("|") + name;
+    if (loggedToday.value(key) == detail)
+        return false;
+
+    const QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
+    QSqlQuery q(m_db);
+    q.prepare(QStringLiteral(
+        "SELECT id FROM op_log WHERE action=? AND name=? "
+        "AND created_at>=? AND created_at<? ORDER BY id DESC LIMIT 1"));
+    q.addBindValue(action);
+    q.addBindValue(name);
+    q.addBindValue(dayStart);
+    q.addBindValue(dayEnd);
+    if (!q.exec())
+        return false;
+    if (q.next()) {
+        const int id = q.value(0).toInt();
+        q.prepare(QStringLiteral("UPDATE op_log SET detail=?,created_at=? WHERE id=?"));
+        q.addBindValue(detail);
+        q.addBindValue(now);
+        q.addBindValue(id);
+        const bool ok = q.exec();
+        if (ok)
+            loggedToday.insert(key, detail);
+        return ok;
+    }
+
+    q.prepare(QStringLiteral(
+        "INSERT INTO op_log(oper,action,model,name,detail,created_at) VALUES(?,?,?,?,?,?)"));
+    q.addBindValue(oper.isEmpty() ? QStringLiteral("系统") : oper);
+    q.addBindValue(action);
+    q.addBindValue(QString());
+    q.addBindValue(name);
+    q.addBindValue(detail);
+    q.addBindValue(now);
+    const bool ok = q.exec();
+    if (ok)
+        loggedToday.insert(key, detail);
+    return ok;
+}
+
+void DatabaseManager::appendDeviceLog(const QString &line)
+{
+    if (m_dbDir.isEmpty()) return;
+    const QString path = QDir(m_dbDir).filePath(QStringLiteral("设备日志.txt"));
+    QDir().mkpath(m_dbDir);
+    static const qint64 kMaxBytes = 2 * 1024 * 1024; // 2MB 上限，超过裁掉旧的一半
+    QFileInfo fi(path);
+    if (fi.exists() && fi.size() > kMaxBytes) {
+        QFile src(path);
+        if (src.open(QIODevice::ReadOnly)) {
+            const QByteArray all = src.readAll();
+            src.close();
+            QFile dst(path);
+            if (dst.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                dst.write(all.mid(all.size() / 2)); // 保留较新的一半
+                dst.close();
+            }
+        }
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Append)) return;
+    f.write((QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd hh:mm:ss"))
+             + QStringLiteral("  ") + line + QLatin1Char('\n')).toUtf8());
+    f.close();
+}
+
 QList<OpLog> DatabaseManager::opLogs(const QDateTime &since) const
 {
     // 客户端本机没有 op_log 表，所有账号的操作都由服务器统一记录，这里转发只读查询
@@ -994,6 +1675,20 @@ void DatabaseManager::ensureProductColumns()
         QSqlQuery a(m_db);
         a.exec(QStringLiteral("ALTER TABLE product ADD COLUMN %1 %2").arg(c.first, c.second));
     }
+}
+
+// 旧库的技术项目表没有 fold_state：0=自动归类，1=手动折叠，2=手动移出
+void DatabaseManager::ensureTechProjectColumns()
+{
+    QSqlQuery q(m_db);
+    q.exec(QStringLiteral("PRAGMA table_info(tech_project)"));
+    QStringList have;
+    while (q.next())
+        have << q.value(1).toString();
+    if (have.contains(QStringLiteral("fold_state")))
+        return;
+    QSqlQuery a(m_db);
+    a.exec(QStringLiteral("ALTER TABLE tech_project ADD COLUMN fold_state INTEGER NOT NULL DEFAULT 0"));
 }
 
 // 旧版 mold_item 表字段较少，CREATE TABLE IF NOT EXISTS 不会改动已存在的表；
@@ -1677,6 +2372,185 @@ QList<CutBatch> DatabaseManager::cutBatches(QString *err) const
     return out;
 }
 
+QList<CutPlan> DatabaseManager::cutPlans(QString *err) const
+{
+    if (err) err->clear();
+    if (!isServer()) return RemoteApiClient::instance().cutPlans(err);
+    QList<CutPlan> out;
+    QSqlQuery q(m_db);
+    if (!q.exec(QStringLiteral(
+            "SELECT p.id,p.harness_id,p.name,p.plan_date,p.dispatching,p.creator,p.created_at,"
+            "p.total_rows,p.quantity,"
+            " (SELECT COUNT(*) FROM cut_task t WHERE t.plan_id=p.id AND t.status>0) "
+            "FROM cut_plan p ORDER BY p.dispatching DESC,p.plan_date DESC,p.id DESC"))) {
+        if (err) *err = q.lastError().text();
+        return out;
+    }
+    while (q.next()) {
+        CutPlan p;
+        p.id = q.value(0).toInt();
+        p.harnessId = q.value(1).toInt();
+        p.name = q.value(2).toString();
+        p.planDate = q.value(3).toString();
+        p.dispatching = q.value(4).toInt();
+        p.creator = q.value(5).toString();
+        p.createdAt = q.value(6).toString();
+        p.totalRows = q.value(7).toInt();
+        p.quantity = q.value(8).toInt() > 0 ? q.value(8).toInt() : 1;
+        p.taskCount = q.value(9).toInt();
+        out.append(p);
+    }
+    return out;
+}
+
+int DatabaseManager::cutCreatePlan(int harnessId, const QString &planDate, const QString &creator,
+                                   QString *err, int quantity)
+{
+    if (err) err->clear();
+    if (!isServer()) return RemoteApiClient::instance().cutCreatePlan(harnessId, planDate, creator, err, quantity);
+    if (quantity <= 0) quantity = 1;
+    QSqlQuery q(m_db);
+    if (!q.prepare(QStringLiteral("SELECT name,total_rows FROM cut_harness WHERE id=?"))) {
+        if (err) *err = q.lastError().text();
+        return -1;
+    }
+    q.addBindValue(harnessId);
+    if (!q.exec() || !q.next()) {
+        if (err) *err = QStringLiteral("来源线束不存在");
+        return -1;
+    }
+    const QString name = q.value(0).toString();
+    const int rows = q.value(1).toInt();
+    q.finish();
+    m_db.transaction();
+    QSqlQuery ins(m_db);
+    ins.prepare(QStringLiteral(
+        "INSERT INTO cut_plan(harness_id,name,plan_date,dispatching,creator,created_at,total_rows,quantity) "
+        "VALUES(?,?,?,0,?,?,?,?)"));
+    ins.addBindValue(harnessId);
+    ins.addBindValue(name);
+    ins.addBindValue(planDate);
+    ins.addBindValue(creator);
+    ins.addBindValue(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
+    ins.addBindValue(rows);
+    ins.addBindValue(quantity);
+    if (!ins.exec() || ins.numRowsAffected() <= 0) {
+        if (err) *err = ins.lastError().text();
+        m_db.rollback();
+        return -1;
+    }
+    const int id = ins.lastInsertId().toInt();
+    addOpLog(QStringLiteral("创建计划"), name, planDate, QStringLiteral("%1 条明细").arg(rows));
+    m_db.commit();
+    return id;
+}
+
+bool DatabaseManager::cutDeletePlan(int planId, QString *err)
+{
+    if (err) err->clear();
+    if (!isServer()) return RemoteApiClient::instance().cutDeletePlan(planId, err);
+    if (planId <= 0) {
+        if (err) *err = QStringLiteral("计划 ID 无效");
+        return false;
+    }
+    m_db.transaction();
+    QSqlQuery q(m_db);
+    // 只删除该计划派出的任务，不影响母版线束明细和其它计划
+    q.prepare(QStringLiteral("DELETE FROM cut_task WHERE plan_id=?"));
+    q.addBindValue(planId);
+    bool ok = q.exec();
+    q.prepare(QStringLiteral("DELETE FROM cut_plan WHERE id=?"));
+    q.addBindValue(planId);
+    ok &= q.exec();
+    const int n = q.numRowsAffected();
+    if (!ok) {
+        if (err) *err = q.lastError().text();
+        m_db.rollback();
+        return false;
+    }
+    m_db.commit();
+    if (n <= 0) {
+        if (err) *err = QStringLiteral("计划不存在或已被删除");
+        return false;
+    }
+    addOpLog(QStringLiteral("删除计划"), QString::number(planId), QString(), QString());
+    return true;
+}
+
+bool DatabaseManager::cutSetPlanDispatching(int planId, bool on, QString *err)
+{
+    if (err) err->clear();
+    if (!isServer()) return RemoteApiClient::instance().cutSetPlanDispatching(planId, on, err);
+    m_db.transaction();
+    QSqlQuery q(m_db);
+    q.prepare(QStringLiteral("UPDATE cut_plan SET dispatching=? WHERE id=?"));
+    q.addBindValue(on ? 1 : 0);
+    q.addBindValue(planId);
+    if (!q.exec() || q.numRowsAffected() <= 0) {
+        if (err) *err = q.lastError().text().isEmpty() ? QStringLiteral("计划不存在") : q.lastError().text();
+        m_db.rollback();
+        return false;
+    }
+    // 设为派工中：计划下每条明细先落一条「待分配」任务（status=0，machine_id=0）。
+    // 智能分配只做预演，确认派工时才把机台写进这些行，状态从 待分配 → 待确认 → 待生产。
+    // 取消派工中：清掉尚未确认的待分配行，已派工的任务不受影响。
+    QSqlQuery tq(m_db);
+    if (on) {
+        tq.prepare(QStringLiteral(
+            "INSERT INTO cut_task(batch_id,plan_id,item_id,machine_id,quantity,done_qty,status,created_at) "
+            "SELECT p.harness_id,p.id,i.id,0,"
+            " CASE WHEN p.quantity>0 THEN p.quantity ELSE 1 END,0,0,? "
+            "FROM cut_plan p JOIN cut_item i ON i.batch_id=p.harness_id "
+            "WHERE p.id=? AND NOT EXISTS("
+            " SELECT 1 FROM cut_task t WHERE t.plan_id=p.id AND t.item_id=i.id)"));
+        tq.addBindValue(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
+        tq.addBindValue(planId);
+    } else {
+        tq.prepare(QStringLiteral("DELETE FROM cut_task WHERE plan_id=? AND status=0"));
+        tq.addBindValue(planId);
+    }
+    if (!tq.exec()) {
+        if (err) *err = tq.lastError().text();
+        m_db.rollback();
+        return false;
+    }
+    m_db.commit();
+    addOpLog(on ? QStringLiteral("计划设为派工中") : QStringLiteral("计划取消派工中"),
+             QString::number(planId), QString(), QString());
+    return true;
+}
+
+bool DatabaseManager::cutSetPlanQuantity(int planId, int quantity, QString *err)
+{
+    if (err) err->clear();
+    if (!isServer()) return RemoteApiClient::instance().cutSetPlanQuantity(planId, quantity, err);
+    if (planId <= 0 || quantity <= 0) {
+        if (err) *err = QStringLiteral("计划或数量无效");
+        return false;
+    }
+    QSqlQuery q(m_db);
+    q.prepare(QStringLiteral("UPDATE cut_plan SET quantity=? WHERE id=?"));
+    q.addBindValue(quantity);
+    q.addBindValue(planId);
+    if (!q.exec()) {
+        if (err) *err = q.lastError().text();
+        return false;
+    }
+    if (q.numRowsAffected() <= 0) {
+        if (err) *err = QStringLiteral("计划不存在");
+        return false;
+    }
+    // 待分配任务的数量跟随计划，避免确认派工后数量还是旧值
+    QSqlQuery uq(m_db);
+    uq.prepare(QStringLiteral("UPDATE cut_task SET quantity=? WHERE plan_id=? AND status=0"));
+    uq.addBindValue(quantity);
+    uq.addBindValue(planId);
+    uq.exec();
+    addOpLog(QStringLiteral("设置计划数量"), QString::number(planId), QString(),
+             QStringLiteral("每条任务 %1 根").arg(quantity));
+    return true;
+}
+
 QList<CutItem> DatabaseManager::cutItems(int batchId, QString *err) const
 {
     if (err) err->clear();
@@ -1897,6 +2771,27 @@ bool DatabaseManager::cutSaveRule(CutRule *r, QString *err)
         r->matchValue = r->matchValue.trimmed();
         if (r->matchType.isEmpty()) r->matchType = QStringLiteral("contains");
     }
+    // 每台机器的「线径(截面)」范围规则只允许一条。
+    // 新增时直接改写到已有规则上；编辑其它规则为线径时，删掉该机器旧的范围规则。
+    if (r->isRange()) {
+        QSqlQuery old(m_db);
+        old.prepare(QStringLiteral(
+            "SELECT id FROM cut_rule WHERE field=? AND target_machine=? AND id<>? LIMIT 1"));
+        old.addBindValue(QStringLiteral("section"));
+        old.addBindValue(QString::number(r->machineId));
+        old.addBindValue(r->id);
+        if (old.exec() && old.next()) {
+            const int oldId = old.value(0).toInt();
+            if (r->id <= 0) {
+                r->id = oldId;
+            } else {
+                QSqlQuery del(m_db);
+                del.prepare(QStringLiteral("DELETE FROM cut_rule WHERE id=?"));
+                del.addBindValue(oldId);
+                del.exec();
+            }
+        }
+    }
     // 去重：同字段 + 同匹配方式 + 同匹配值（忽略大小写/首尾空格）+ 同目标机台视为重复
     {
         QSqlQuery dup(m_db);
@@ -1938,8 +2833,17 @@ bool DatabaseManager::cutSaveRule(CutRule *r, QString *err)
         return false;
     }
     if (r->id <= 0) r->id = q.lastInsertId().toInt();
-    addOpLog(QStringLiteral("保存派单规则"), CutRule::fieldText(r->field), r->valueText(),
-             QStringLiteral("机台%1").arg(r->machineId));
+    QString machineName = QStringLiteral("机台%1").arg(r->machineId);
+    for (const CutMachine &m : cutMachines(nullptr)) {
+        if (m.id == r->machineId) { machineName = m.name; break; }
+    }
+    QJsonArray rows;
+    rows.append(opRow(QStringLiteral("规则字段"), CutRule::fieldText(r->field), QString()));
+    rows.append(opRow(QStringLiteral("匹配方式"), CutRule::matchText(r->matchType), QString()));
+    rows.append(opRow(QStringLiteral("匹配值"), QString(), r->valueText()));
+    rows.append(opRow(QStringLiteral("目标机台"), QString(), machineName));
+    addOpLog(QStringLiteral("保存派单规则"), CutRule::fieldText(r->field),
+             QStringLiteral("%1 → %2").arg(r->valueText(), machineName), opRowsJson(rows));
     return true;
 }
 
@@ -1993,45 +2897,94 @@ bool DatabaseManager::cutDispatch(int batchId, int machineId, const QList<int> &
 // 智能分配的公共计算部分：规则/Excel 指定机台 + 线径线色归组。
 // 只算出「明细 → 机台」建议，不写库；预览与正式派工共用同一套逻辑。
 bool DatabaseManager::cutComputeAssignments(int batchId, QList<CutAssign> *out,
-                                            int *fixedCount, int *balancedCount, QString *err) const
+                                            int *fixedCount, int *balancedCount, QString *err,
+                                            const QList<CutPlan> &plans,
+                                            const QList<int> &allowedMachineIds,
+                                            const QStringList &enabledFields) const
 {
     if (out) out->clear();
     if (fixedCount) *fixedCount = 0;
     if (balancedCount) *balancedCount = 0;
+    // 本次参与匹配的规则字段；空列表表示所有规则字段都不参与。
+    const QSet<QString> enabledFieldSet(enabledFields.begin(), enabledFields.end());
+    const bool sectionFieldEnabled = enabledFieldSet.contains(QLatin1String("section"));
+    // 多计划模式：plans 为所有派工中的计划；把所有来源线束的明细合并，
+    // 用 itemId → planId 映射保证跨计划负载均衡，输出时带回各自 planId。
+    const bool planMode = !plans.isEmpty();
+    QHash<int, int> itemPlan;      // itemId → planId
+    QHash<int, int> itemBatch;     // itemId → harnessId（用于任务 batch_id）
+    QHash<QString, QString> planDateById;  // planId → planDate
+    for (const CutPlan &p : plans) planDateById.insert(QString::number(p.id), p.planDate);
+
     const QList<CutMachine> machines = cutMachines(err);
     QList<CutMachine> active;
     int otherMachineId = 0;   // 「其他」= 人工/手动下线，未匹配线径规则的任务直接归它
     for (const CutMachine &m : machines) {
         if (m.code == QLatin1String("OTHER")) { otherMachineId = m.id; continue; }
-        if (m.active) active.append(m);
+        if (!m.active) continue;
+        // 用户在「智能分配」弹窗里勾选的机台才参与分配；「其他」始终可用
+        if (!allowedMachineIds.isEmpty() && !allowedMachineIds.contains(m.id)) continue;
+        active.append(m);
     }
     if (active.isEmpty()) {
-        if (err) *err = QStringLiteral("没有可用的下线机");
+        if (err) *err = allowedMachineIds.isEmpty()
+                            ? QStringLiteral("没有可用的下线机")
+                            : QStringLiteral("请至少勾选一台机台参与智能分配");
         return false;
     }
-    // 已派工数量（用于均衡）：统计本批次各机器现有任务数
+    // 已派工数量（用于均衡）：单批次按 batch_id，多计划按 plan_id
     QMap<int, int> load;
     for (const CutMachine &m : active) load[m.id] = 0;
     {
         QSqlQuery q(m_db);
-        q.prepare(QStringLiteral("SELECT machine_id,COUNT(*) FROM cut_task WHERE batch_id=? GROUP BY machine_id"));
-        q.addBindValue(batchId);
+        if (planMode) {
+            QStringList ph;
+            QList<int> pids;
+            for (const CutPlan &p : plans) { ph << QStringLiteral("?"); pids << p.id; }
+            q.prepare(QStringLiteral("SELECT machine_id,COUNT(*) FROM cut_task WHERE plan_id IN (")
+                      + ph.join(QLatin1Char(',')) + QStringLiteral(") AND status>0 GROUP BY machine_id"));
+            for (int pid : pids) q.addBindValue(pid);
+        } else {
+            q.prepare(QStringLiteral("SELECT machine_id,COUNT(*) FROM cut_task WHERE batch_id=? AND status>0 GROUP BY machine_id"));
+            q.addBindValue(batchId);
+        }
         if (q.exec())
             while (q.next()) load[q.value(0).toInt()] += q.value(1).toInt();
     }
 
-    const QList<CutItem> allItems = cutItems(batchId, err);
+    QList<CutItem> allItems;
+    if (planMode) {
+        for (const CutPlan &p : plans) {
+            const QList<CutItem> its = cutItems(p.harnessId, err);
+            for (const CutItem &it : its) {
+                itemPlan.insert(it.id, p.id);
+                itemBatch.insert(it.id, p.harnessId);
+                allItems.append(it);
+            }
+        }
+    } else {
+        allItems = cutItems(batchId, err);
+    }
     // 只处理尚未派工的明细
     QSet<int> dispatched;
     {
         QSqlQuery q(m_db);
-        q.prepare(QStringLiteral("SELECT DISTINCT item_id FROM cut_task WHERE batch_id=?"));
-        q.addBindValue(batchId);
+        if (planMode) {
+            QStringList ph;
+            QList<int> pids;
+            for (const CutPlan &p : plans) { ph << QStringLiteral("?"); pids << p.id; }
+            q.prepare(QStringLiteral("SELECT DISTINCT item_id FROM cut_task WHERE plan_id IN (")
+                      + ph.join(QLatin1Char(',')) + QStringLiteral(") AND status>0"));
+            for (int pid : pids) q.addBindValue(pid);
+        } else {
+            q.prepare(QStringLiteral("SELECT DISTINCT item_id FROM cut_task WHERE batch_id=? AND status>0"));
+            q.addBindValue(batchId);
+        }
         if (q.exec())
             while (q.next()) dispatched.insert(q.value(0).toInt());
     }
 
-    struct Assign { int itemId; int machineId; };
+    struct Assign { int itemId; int machineId; int planId = 0; };
     QList<Assign> assigns;
     QSet<int> assignedItems;
     QHash<int, int> itemMachine;   // itemId → 已确定机台，供材料归组参照
@@ -2044,6 +2997,7 @@ bool DatabaseManager::cutComputeAssignments(int batchId, QList<CutAssign> *out,
     QList<CutRule> rules = cutRules(err);
     QList<CutRule> hardRules;
     QList<CutRule> sectionRules;
+    QList<CutRule> skippedRules;   // 字段未勾选或目标机台未勾选而本次跳过的规则
     auto machineActive = [&active](int mid) {
         for (const CutMachine &m : active) if (m.id == mid) return true;
         return false;
@@ -2055,7 +3009,13 @@ bool DatabaseManager::cutComputeAssignments(int batchId, QList<CutAssign> *out,
         return false;
     };
     for (const CutRule &r : rules) {
-        if (!r.enabled || r.machineId <= 0 || !ruleTargetValid(r.machineId)) continue;
+        if (!r.enabled || r.machineId <= 0) continue;
+        // 取消勾选的规则字段、未勾选的目标机台，本次都不参与匹配。
+        // 记录被跳过的规则：命中这些规则的明细改为按线材和任务量均衡分配。
+        if (!enabledFieldSet.contains(r.field) || !ruleTargetValid(r.machineId)) {
+            skippedRules.append(r);
+            continue;
+        }
         if (r.isRange()) sectionRules.append(r);
         else hardRules.append(r);
     }
@@ -2063,18 +3023,26 @@ bool DatabaseManager::cutComputeAssignments(int batchId, QList<CutAssign> *out,
     for (const CutMachine &m : active) activeIds.append(m.id);
     QHash<int, CutItem> itemById;
     for (const CutItem &it : allItems) itemById.insert(it.id, it);
+    QSet<int> relaxedItems;
+    for (const CutRule &r : skippedRules)
+        for (const CutItem &it : allItems)
+            if (cutRuleMatches(r, it)) relaxedItems.insert(it.id);
 
     auto ruleMatch = [&hardRules](const CutItem &it) -> int {
         for (const CutRule &r : hardRules)
             if (cutRuleMatches(r, it)) return r.machineId;
         return 0;
     };
-    // 某条明细适合的机台：命中所有线径规则的并集。
-    // 没有任何线径规则覆盖时返回空列表——该材料保持未分配，等人工指定机台。
-    auto sectionCandidates = [&sectionRules](const CutItem &it) -> QList<int> {
+    // 某条明细适合的机台：命中线径规则的并集。
+    // 线径字段被取消勾选，或明细命中了被跳过的规则时，所有已勾选机台都可作为候选，
+    // 由后续按线材归组 + 负载均衡决定；否则无线径规则覆盖仍归「其他」人工下线。
+    auto sectionCandidates = [&sectionRules, &activeIds, &sectionFieldEnabled,
+                              &relaxedItems](const CutItem &it) -> QList<int> {
+        if (!sectionFieldEnabled) return activeIds;
         QList<int> opts;
         for (const CutRule &r : sectionRules)
             if (cutRuleMatches(r, it) && !opts.contains(r.machineId)) opts.append(r.machineId);
+        if (opts.isEmpty() && relaxedItems.contains(it.id)) return activeIds;
         return opts;
     };
 
@@ -2180,7 +3148,8 @@ bool DatabaseManager::cutComputeAssignments(int batchId, QList<CutAssign> *out,
         if (colorCmp != 0) return colorCmp < 0;
         return cutMaterialKey(ia) < cutMaterialKey(ib);
     });
-    for (const Assign &a : assigns) out->append({a.itemId, a.machineId});
+    for (const Assign &a : assigns)
+        out->append({a.itemId, a.machineId, planMode ? itemPlan.value(a.itemId, 0) : 0});
     if (fixedCount) *fixedCount = nFixed;
     if (balancedCount) *balancedCount = nBalanced;
     return true;
@@ -2300,6 +3269,118 @@ bool DatabaseManager::cutCommitDispatch(int batchId, const QList<CutAssign> &ass
     return true;
 }
 
+// 多计划智能分配预览：所有派工中计划合并计算，返回带 planId 的虚拟任务
+bool DatabaseManager::cutPlanDispatchPreview(QList<CutTask> *tasks, int *fixedCount,
+                                             int *balancedCount, QString *err,
+                                             const QList<int> &allowedMachineIds,
+                                             const QStringList &enabledFields) const
+{
+    if (err) err->clear();
+    if (!isServer()) return RemoteApiClient::instance().cutPlanDispatchPreview(
+                             tasks, fixedCount, balancedCount, err, allowedMachineIds, enabledFields);
+    const QList<CutPlan> plans = cutPlans(err);
+    QList<CutPlan> dispatching;
+    for (const CutPlan &p : plans) if (p.dispatching) dispatching.append(p);
+    if (dispatching.isEmpty()) {
+        if (err) *err = QStringLiteral("没有派工中的计划，请先在「已导入线束」创建计划并设为派工中");
+        return false;
+    }
+    QList<CutAssign> assigns;
+    if (!cutComputeAssignments(0, &assigns, fixedCount, balancedCount, err, dispatching,
+                               allowedMachineIds, enabledFields))
+        return false;
+
+    QHash<int, CutItem> itemsById;
+    QHash<int, CutPlan> planById;
+    for (const CutPlan &p : dispatching) planById.insert(p.id, p);
+    for (const CutPlan &p : dispatching)
+        for (const CutItem &it : cutItems(p.harnessId, err)) itemsById.insert(it.id, it);
+    if (tasks) tasks->clear();
+    for (const CutAssign &a : assigns) {
+        const CutItem it = itemsById.value(a.itemId);
+        if (it.id <= 0) continue;
+        CutTask t;
+        t.id = 0;
+        t.planId = a.planId;
+        t.batchId = planById.value(a.planId).harnessId;
+        t.planDate = planById.value(a.planId).planDate;
+        t.itemId = it.id;
+        t.machineId = a.machineId;
+        t.quantity = planById.value(a.planId).quantity > 0
+                     ? planById.value(a.planId).quantity : 1;
+        t.status = 0;
+        t.seq = it.seq;
+        t.circuit = it.circuit;
+        t.color = it.color;
+        t.wireLength = it.wireLength;
+        t.section = it.section;
+        t.workLeft = it.workLeft;
+        t.workRight = it.workRight;
+        t.batchCreatedAt = t.planDate;      // 任务号用计划日期
+        t.batchName = planById.value(a.planId).name;
+        if (tasks) tasks->append(t);
+    }
+    return true;
+}
+
+bool DatabaseManager::cutCommitPlanDispatch(const QList<CutAssign> &assigns, QString *err)
+{
+    if (err) err->clear();
+    if (!isServer()) return RemoteApiClient::instance().cutCommitPlanDispatch(assigns, err);
+    if (assigns.isEmpty()) {
+        if (err) *err = QStringLiteral("没有需要派工的任务");
+        return false;
+    }
+    QHash<int, CutPlan> planById;
+    for (const CutPlan &p : cutPlans(err)) planById.insert(p.id, p);
+    const QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
+    m_db.transaction();
+    // 优先把「待分配」行（status=0）更新成正式任务（机台 + 待生产），
+    // 保证一条明细只有一行任务，重复点「确认派工」也不会生成重复任务。
+    QSqlQuery upd(m_db);
+    QSqlQuery ins(m_db);
+    for (const CutAssign &a : assigns) {
+        if (a.machineId <= 0 || a.planId <= 0) continue;
+        const CutPlan p = planById.value(a.planId);
+        if (p.id <= 0) continue;
+        // 优先用该条任务自己的数量（计划表设置），兼容旧调用回退到计划数量
+        const int qty = a.quantity > 0 ? a.quantity : (p.quantity > 0 ? p.quantity : 1);
+        upd.prepare(QStringLiteral("UPDATE cut_task SET machine_id=?,quantity=?,status=1 "
+                                   "WHERE plan_id=? AND item_id=? AND status=0"));
+        upd.addBindValue(a.machineId);
+        upd.addBindValue(qty);
+        upd.addBindValue(a.planId);
+        upd.addBindValue(a.itemId);
+        if (!upd.exec()) {
+            if (err) *err = upd.lastError().text();
+            m_db.rollback();
+            return false;
+        }
+        if (upd.numRowsAffected() > 0) continue;   // 待分配行已升级为待生产
+        // 兼容没有待分配行的旧数据：直接补插一条正式任务
+        ins.prepare(QStringLiteral(
+            "INSERT INTO cut_task(batch_id,plan_id,item_id,machine_id,quantity,done_qty,status,created_at) "
+            "VALUES(?,?,?,?,?,0,1,?)"));
+        ins.addBindValue(p.harnessId);
+        ins.addBindValue(a.planId);
+        ins.addBindValue(a.itemId);
+        ins.addBindValue(a.machineId);
+        ins.addBindValue(qty);
+        ins.addBindValue(now);
+        if (!ins.exec()) {
+            if (err) *err = ins.lastError().text();
+            m_db.rollback();
+            return false;
+        }
+    }
+    m_db.commit();
+    int committed = 0;
+    for (const CutAssign &a : assigns) if (a.machineId > 0 && a.planId > 0) ++committed;
+    addOpLog(QStringLiteral("确认派工(计划)"), QString(), QString(),
+             QStringLiteral("多计划正式派工 %1 条").arg(committed));
+    return true;
+}
+
 // 待生产任务改派机台：只改 machine_id，不动批次/明细/数量/状态
 bool DatabaseManager::cutRetask(int taskId, int machineId, QString *err)
 {
@@ -2309,6 +3390,34 @@ bool DatabaseManager::cutRetask(int taskId, int machineId, QString *err)
         if (err) *err = QStringLiteral("任务或目标机台无效");
         return false;
     }
+    // 改派前先取旧机台、型号、计划日期和任务序号；历史日志必须留下可追溯的 from/to
+    QString oldMachineName, newMachineName, modelText, taskNoText;
+    QSqlQuery info(m_db);
+    info.prepare(QStringLiteral(
+        "SELECT t.machine_id, om.name, op.name, p.plan_date, p.name, "
+        "       (SELECT COUNT(*) FROM cut_task x WHERE x.plan_id=t.plan_id AND x.id<=t.id) "
+        "FROM cut_task t "
+        "LEFT JOIN cut_machine om ON om.id=t.machine_id "
+        "LEFT JOIN cut_machine op ON op.id=? "
+        "LEFT JOIN cut_plan p ON p.id=t.plan_id "
+        "WHERE t.id=? AND t.status=1"));
+    info.addBindValue(machineId);
+    info.addBindValue(taskId);
+    if (info.exec() && info.next()) {
+        oldMachineName = info.value(1).toString();
+        newMachineName = info.value(2).toString();
+        const QString planDate = info.value(3).toString();
+        modelText = info.value(4).toString();
+        const int seq = info.value(5).toInt();
+        const QString stamp = info.value(3).isNull() ? QString() : QString(planDate).remove(QLatin1Char('-'));
+        if (!stamp.isEmpty()) taskNoText = QStringLiteral("%1-%2").arg(stamp).arg(seq);
+    }
+    if (oldMachineName.isEmpty()) oldMachineName = QStringLiteral("原机台");
+    if (newMachineName.isEmpty()) newMachineName = QStringLiteral("机台%1").arg(machineId);
+    // 老任务没有计划日期时，退化成数据库任务 ID，至少保证日志名称不为空
+    if (taskNoText.isEmpty()) taskNoText = QString::number(taskId);
+    if (modelText.isEmpty()) modelText = taskNoText;
+
     QSqlQuery q(m_db);
     q.prepare(QStringLiteral("UPDATE cut_task SET machine_id=? WHERE id=? AND status=1"));
     q.addBindValue(machineId);
@@ -2321,22 +3430,26 @@ bool DatabaseManager::cutRetask(int taskId, int machineId, QString *err)
         if (err) *err = QStringLiteral("任务不存在，或已不在「待生产」状态（只有待生产任务可改派）");
         return false;
     }
-    addOpLog(QStringLiteral("任务改派"), QString::number(taskId), QString(),
-             QStringLiteral("改派到机台%1").arg(machineId));
+
+    QJsonArray rows;
+    rows.append(opRow(QStringLiteral("任务 %1 的机台").arg(taskNoText), oldMachineName, newMachineName));
+    addOpLog(QStringLiteral("任务改派"), modelText, taskNoText, opRowsJson(rows));
     return true;
 }
 
 QList<CutTask> DatabaseManager::cutTasks(int batchId, int machineId, const QString &status,
-                                         QString *err) const
+                                         QString *err, int planId) const
 {
     if (err) err->clear();
-    if (!isServer()) return RemoteApiClient::instance().cutTasks(batchId, machineId, status, err);
+    if (!isServer()) return RemoteApiClient::instance().cutTasks(batchId, machineId, status, err, planId);
     QList<CutTask> out;
     QStringList cond;
     QVariantList binds;
     if (batchId > 0) { cond << QStringLiteral("t.batch_id=?"); binds << batchId; }
+    if (planId > 0) { cond << QStringLiteral("t.plan_id=?"); binds << planId; }
     if (machineId > 0) { cond << QStringLiteral("t.machine_id=?"); binds << machineId; }
     if (status == QLatin1String("pending")) cond << QStringLiteral("t.status=0");
+    else if (status == QLatin1String("confirming")) cond << QStringLiteral("1=0");  // 待确认只来自智能分配预览，没有落库行
     else if (status == QLatin1String("assigned")) cond << QStringLiteral("t.status=1");
     else if (status == QLatin1String("doing")) cond << QStringLiteral("t.status=2");
     else if (status == QLatin1String("done")) cond << QStringLiteral("t.status=3");
@@ -2347,7 +3460,7 @@ QList<CutTask> DatabaseManager::cutTasks(int batchId, int machineId, const QStri
                              "i.seq,i.circuit,i.color,i.wire_length,i.section,"
                              "i.work_left,i.work_right,b.created_at,"
                              "i.material,i.strip_left,i.strip_right,i.terminal_left,i.terminal_right,"
-                             "b.name,b.batch_no "
+                             "b.name,b.batch_no,t.plan_id "
                              "FROM cut_task t LEFT JOIN cut_item i ON i.id=t.item_id "
                              "LEFT JOIN cut_harness b ON b.id=t.batch_id") + where
               + QStringLiteral(" ORDER BY t.id"));
@@ -2356,26 +3469,56 @@ QList<CutTask> DatabaseManager::cutTasks(int batchId, int machineId, const QStri
         if (err) *err = q.lastError().text();
         return out;
     }
-    while (q.next()) out.append(cutTaskFromQuery(q));
+    while (q.next()) {
+        CutTask t = cutTaskFromQuery(q);
+        t.planId = q.value(25).toInt();   // 主查询已带，避免下面逐行再查一次
+        out.append(t);
+    }
     if (!out.isEmpty()) {
-        // 任务号统一为「批次导入时间 + 批次内序号」，按全量任务编号，筛选后不变化
-        QHash<int, int> batchSeq;
+        // 计划信息：planId → planDate / 型号
+        QHash<int, QString> planDateById;
+        QHash<int, QString> planNameById;
+        QSqlQuery pq(m_db);
+        if (pq.exec(QStringLiteral("SELECT id,plan_date,name FROM cut_plan")))
+            while (pq.next()) {
+                planDateById.insert(pq.value(0).toInt(), pq.value(1).toString());
+                planNameById.insert(pq.value(0).toInt(), pq.value(2).toString());
+            }
+        // 任务号：有计划用「计划日期 + 序号」，旧任务仍用「批次导入时间 + 序号」
+        QHash<int, int> seqByKey;
         QHash<int, QString> taskNoById;
         QSqlQuery nq(m_db);
-        nq.exec(QStringLiteral(
-            "SELECT t.id,t.batch_id,b.created_at FROM cut_task t"
-            " LEFT JOIN cut_harness b ON b.id=t.batch_id ORDER BY t.id"));
+        nq.exec(QStringLiteral("SELECT id,plan_id FROM cut_task ORDER BY id"));
         while (nq.next()) {
             const int id = nq.value(0).toInt();
-            const int bid = nq.value(1).toInt();
-            const int no = ++batchSeq[bid];
-            const QDateTime dt = QDateTime::fromString(nq.value(2).toString(), Qt::ISODate);
-            const QString stamp = dt.isValid() ? dt.toString(QStringLiteral("yyyyMMddHHmm"))
-                                               : QStringLiteral("000000000000");
+            const int pid = nq.value(1).toInt();
+            const int key = pid > 0 ? pid : -id;   // 旧任务各自独立分组，保持原编号行为
+            const int no = ++seqByKey[key];
+            const QString stamp = pid > 0
+                ? QString(planDateById.value(pid)).remove(QLatin1Char('-'))
+                : QStringLiteral("000000000000");
             taskNoById.insert(id, QStringLiteral("%1-%2").arg(stamp).arg(no));
         }
-        for (CutTask &t : out) t.taskNo = taskNoById.value(t.id);
+        for (CutTask &t : out) {
+            // planId 已由主查询带入，不再逐行 SELECT（原来 63 行 = 63 次 SQL）
+            t.planDate = planDateById.value(t.planId);
+            t.planName = planNameById.value(t.planId);
+            if (t.planId > 0 && t.batchName.isEmpty()) t.batchName = planNameById.value(t.planId);
+            t.taskNo = taskNoById.value(t.id);
+        }
     }
+    // 任务列表按「截面数值由小到大 + 线色 + 材料组」排序，同线材连续显示：
+    // 不能只按 t.id（派工写入顺序）：多次派工/不同型号混在一起时截面会乱序
+    // （如 2.5→1.0→0.5）。用数值排序保证 0.5 < 0.75 < 1.0 < 2.0 < 2.5 < 4.0。
+    // 任务号 taskNo 已在上面按 id 算好，排序不影响编号。
+    std::stable_sort(out.begin(), out.end(), [](const CutTask &a, const CutTask &b) {
+        const double sa = cutSectionNumber(a.section);
+        const double sb = cutSectionNumber(b.section);
+        if (sa >= 0.0 && sb >= 0.0 && qAbs(sa - sb) > 1e-9) return sa < sb;
+        const int cc = a.color.trimmed().compare(b.color.trimmed(), Qt::CaseInsensitive);
+        if (cc != 0) return cc < 0;
+        return a.id < b.id;
+    });
     return out;
 }
 
@@ -2395,6 +3538,25 @@ bool DatabaseManager::cutFinishTask(int taskId, int doneQty, const QString &oper
     }
     addOpLog(QStringLiteral("完成下线任务"), QString(), operatorName,
              QStringLiteral("任务%1，完成 %2 条").arg(taskId).arg(doneQty));
+    return true;
+}
+
+bool DatabaseManager::cutReopenTask(int taskId, QString *err)
+{
+    if (err) err->clear();
+    if (!isServer()) return RemoteApiClient::instance().cutReopenTask(taskId, err);
+    QSqlQuery q(m_db);
+    q.prepare(QStringLiteral("UPDATE cut_task SET status=1,done_qty=0,finished_at=NULL WHERE id=? AND status=3"));
+    q.addBindValue(taskId);
+    if (!q.exec()) {
+        if (err) *err = q.lastError().text();
+        return false;
+    }
+    if (q.numRowsAffected() <= 0) {
+        if (err) *err = QStringLiteral("只有已完成任务才能回退为待生产");
+        return false;
+    }
+    addOpLog(QStringLiteral("任务回退待生产"), QString::number(taskId), QString(), QString());
     return true;
 }
 
@@ -2472,8 +3634,18 @@ bool DatabaseManager::cutStartTask(int taskId, int machineId, QString *err)
         return false;
     }
     db.commit();
-    addOpLog(QStringLiteral("下线任务开始"), QString(), QStringLiteral("设备%1").arg(machineId),
-             QStringLiteral("任务%1").arg(taskId));
+    // 名称列用派工设备名（一号机/三号机），与「派单规则」「任务与派工」里显示的设备名一致
+    QString machineName;
+    {
+        QSqlQuery mq(m_db);
+        mq.prepare(QStringLiteral("SELECT name FROM cut_machine WHERE id=?"));
+        mq.addBindValue(machineId);
+        if (mq.exec() && mq.next()) machineName = mq.value(0).toString();
+    }
+    if (machineName.isEmpty()) machineName = QStringLiteral("设备%1").arg(machineId);
+    // 设备日志只写服务器数据库目录的滚动文件，不进 op_log（QT 用户日志页不展示、避免崩溃）
+    appendDeviceLog(QStringLiteral("[%1][%2] 下线任务开始 任务%3")
+                    .arg(machineName, currentOperator()).arg(taskId));
     return true;
 }
 
@@ -2504,6 +3676,26 @@ bool DatabaseManager::cutConfirmTask(int taskId, int machineId, const QString &o
     const int total = q.value(0).toInt();
     const int done = q.value(1).toInt();
     const int oldStatus = q.value(2).toInt();
+
+    // 用户日志显示真实型号 + 用户任务号，而不是空白型号 + 数据库任务 ID
+    QString modelText, taskNoText;
+    QSqlQuery meta(m_db);
+    meta.prepare(QStringLiteral(
+        "SELECT p.plan_date,p.name,"
+        "       (SELECT COUNT(*) FROM cut_task x WHERE x.plan_id=t.plan_id AND x.id<=t.id) "
+        "FROM cut_task t LEFT JOIN cut_plan p ON p.id=t.plan_id WHERE t.id=?"));
+    meta.addBindValue(taskId);
+    if (meta.exec() && meta.next()) {
+        modelText = meta.value(1).toString();
+        const QString planDate = meta.value(0).toString();
+        const int seq = meta.value(2).toInt();
+        taskNoText = planDate.isEmpty()
+            ? QString::number(taskId)
+            : QStringLiteral("%1-%2").arg(QString(planDate).remove(QLatin1Char('-'))).arg(seq);
+    }
+    if (modelText.isEmpty()) modelText = taskNoText;
+    if (taskNoText.isEmpty()) taskNoText = QString::number(taskId);
+
     if (oldStatus == 3 || oldStatus == 4) {
         db.rollback();
         if (err) *err = QStringLiteral("任务已结束，不能确认");
@@ -2547,9 +3739,19 @@ bool DatabaseManager::cutConfirmTask(int taskId, int machineId, const QString &o
     if (quantity) *quantity = total;
     if (status) *status = nextStatus;
     if (finished) *finished = isFinished;
+    auto statusText = [](int s) -> QString {
+        if (s == 3) return QStringLiteral("已完成");
+        if (s == 2) return QStringLiteral("进行中");
+        if (s == 1) return QStringLiteral("待生产");
+        return QStringLiteral("状态%1").arg(s);
+    };
+    QJsonArray rows;
+    rows.append(opRow(QStringLiteral("完成数量"),
+                      QStringLiteral("%1/%2").arg(done).arg(total),
+                      QStringLiteral("%1/%2").arg(nextDone).arg(total)));
+    rows.append(opRow(QStringLiteral("任务状态"), statusText(oldStatus), statusText(nextStatus)));
     addOpLog(isFinished ? QStringLiteral("下线任务完成") : QStringLiteral("下线任务报产"),
-             QString(), operatorName,
-             QStringLiteral("任务%1，完成 %2/%3").arg(taskId).arg(nextDone).arg(total));
+             modelText, taskNoText, opRowsJson(rows));
     return true;
 }
 
@@ -2878,10 +4080,11 @@ void DatabaseManager::dedupeQtyLogsByDay()
         qInfo() << "已清理同日重复的数量记录" << removed << "条";
 }
 
-bool DatabaseManager::addQtyLog(int productId, int qty, const QDate &date, QString *err)
+bool DatabaseManager::addQtyLog(int productId, int qty, const QDate &date, QString *err,
+                                bool logOp)
 {
     if (!isServer())
-        return RemoteApiClient::instance().addQtyLog(productId, qty, date, err);
+        return RemoteApiClient::instance().addQtyLog(productId, qty, date, err, logOp);
     const Product old = productById(productId);
     const QString day = (date.isValid() ? date : QDate::currentDate()).toString(Qt::ISODate);
     const QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
@@ -2919,14 +4122,35 @@ bool DatabaseManager::addQtyLog(int productId, int qty, const QDate &date, QStri
         if (err) *err = q.lastError().text();
         return false;
     }
-    const bool updated = (existingId >= 0);
-    QJsonArray rows;
-    rows.append(opRow(QStringLiteral("每日数量（%1）").arg(day),
-                      updated ? QString::number(oldQty) : QStringLiteral("（无）"),
-                      QString::number(qty)));
-    addOpLog(updated ? QStringLiteral("修改每日数量") : QStringLiteral("录入每日数量"),
-             old.model, old.name, opRowsJson(rows));
+    if (logOp) {
+        const bool updated = (existingId >= 0);
+        QJsonArray rows;
+        rows.append(opRow(QStringLiteral("每日数量（%1）").arg(day),
+                          updated ? QString::number(oldQty) : QStringLiteral("（无）"),
+                          QString::number(qty)));
+        addOpLog(updated ? QStringLiteral("修改每日数量") : QStringLiteral("录入每日数量"),
+                 old.model, old.name, opRowsJson(rows));
+    }
     return true;
+}
+
+bool DatabaseManager::addBatchQtyOpLog(const QDate &date, int qtyCount, int zeroCount,
+                                       QString *err)
+{
+    if (err) err->clear();
+    if (!isServer())
+        return RemoteApiClient::instance().addBatchQtyOpLog(date, qtyCount, zeroCount, err);
+    if (qtyCount <= 0 && zeroCount <= 0)
+        return true;
+
+    const QString day = (date.isValid() ? date : QDate::currentDate())
+                            .toString(QStringLiteral("yyyy-MM-dd"));
+    QJsonArray rows;
+    rows.append(opRow(QStringLiteral("导入日期"), QStringLiteral("（无）"), day));
+    rows.append(opRow(QStringLiteral("录入数量"), QStringLiteral("0"), QString::number(qtyCount)));
+    rows.append(opRow(QStringLiteral("其中确认归零"), QStringLiteral("0"), QString::number(zeroCount)));
+    return addOpLog(QStringLiteral("批量录入数量"), QString(), QStringLiteral("批量"),
+                    opRowsJson(rows));
 }
 
 QList<QtyLog> DatabaseManager::qtyLogsOf(int productId, QString *err)
@@ -3016,6 +4240,106 @@ bool DatabaseManager::deleteQtyLog(int logId, QString *err)
                       QStringLiteral("（已删除）")));
     addOpLog(QStringLiteral("删除每日数量"), p.model, p.name, opRowsJson(rows));
     return true;
+}
+
+bool DatabaseManager::setBatchQtyDate(const QDate &date, QString *err)
+{
+    if (!isServer())
+        return RemoteApiClient::instance().setBatchQtyDate(date, err);
+    if (!date.isValid()) {
+        if (err) *err = QStringLiteral("批量数量导入日期无效");
+        return false;
+    }
+    QSqlQuery q(m_db);
+    q.prepare(QStringLiteral(
+        "INSERT INTO app_meta(key,value) VALUES('qty_batch_import_date',?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value"));
+    q.addBindValue(date.toString(Qt::ISODate));
+    if (!q.exec()) {
+        if (err) *err = q.lastError().text();
+        return false;
+    }
+    return true;
+}
+
+QString DatabaseManager::batchQtyDate() const
+{
+    QSqlQuery q(m_db);
+    if (!q.exec(QStringLiteral("SELECT value FROM app_meta WHERE key='qty_batch_import_date'")))
+        return QString();
+    return q.next() ? q.value(0).toString() : QString();
+}
+
+QList<Product> DatabaseManager::qtyProductsMissingForDate(const QDate &date,
+                                                          const QList<int> &presentIds) const
+{
+    if (!isServer())
+        return RemoteApiClient::instance().qtyProductsMissingForDate(date, presentIds);
+    QList<Product> out;
+    if (!date.isValid()) return out;
+    QString sql = QStringLiteral(
+        "SELECT p.id,p.category,p.material_code,p.name,p.model,p.qty,p.min_qty,p.max_qty "
+        "FROM product p "
+        "WHERE EXISTS (SELECT 1 FROM product_qty_log l WHERE l.product_id=p.id) "
+        "AND NOT EXISTS (SELECT 1 FROM product_qty_log l WHERE l.product_id=p.id AND l.record_date=?)");
+    // 本次 OCR 已识别到的产品不参与缺失检查；逐项绑定，避免拼接用户输入
+    if (!presentIds.isEmpty()) {
+        sql += QStringLiteral(" AND p.id NOT IN (");
+        for (int i = 0; i < presentIds.size(); ++i) {
+            if (i) sql += QLatin1Char(',');
+            sql += QLatin1Char('?');
+        }
+        sql += QLatin1Char(')');
+    }
+    sql += QStringLiteral(" ORDER BY p.material_code,p.model");
+    QSqlQuery q(m_db);
+    q.prepare(sql);
+    q.addBindValue(date.toString(Qt::ISODate));
+    for (int id : presentIds) q.addBindValue(id);
+    if (!q.exec()) return out;
+    while (q.next()) {
+        Product p;
+        p.id = q.value(0).toInt();
+        p.category = q.value(1).toString();
+        p.materialCode = q.value(2).toString();
+        p.name = q.value(3).toString();
+        p.model = q.value(4).toString();
+        p.qty = q.value(5).toInt();
+        p.minQty = q.value(6).toInt();
+        p.maxQty = q.value(7).toInt();
+        out.append(p);
+    }
+    // 连续两天都写入数量 0 的产品，视为现场已确认确实停产/无库存，不再每天弹窗追问
+    QSet<int> confirmedZero;
+    {
+        QSqlQuery z(m_db);
+        if (z.exec(QStringLiteral(
+                "SELECT product_id,qty,record_date FROM ("
+                "SELECT product_id,qty,record_date,"
+                "ROW_NUMBER() OVER (PARTITION BY product_id ORDER BY record_date DESC) rn "
+                "FROM product_qty_log) WHERE rn<=2 ORDER BY product_id,record_date DESC"))) {
+            QHash<int, QList<QPair<int, QDate>>> lastTwo;
+            while (z.next()) {
+                const int pid = z.value(0).toInt();
+                const int qty = z.value(1).toInt();
+                const QDate d = QDate::fromString(z.value(2).toString(), Qt::ISODate);
+                lastTwo[pid].append(qMakePair(qty, d));
+            }
+            for (auto it = lastTwo.constBegin(); it != lastTwo.constEnd(); ++it) {
+                const QList<QPair<int, QDate>> &v = it.value();
+                if (v.size() == 2 && v.at(0).first == 0 && v.at(1).first == 0
+                    && v.at(1).second.daysTo(v.at(0).second) == 1)
+                    confirmedZero.insert(it.key());
+            }
+        }
+    }
+    if (!confirmedZero.isEmpty()) {
+        for (int i = out.size() - 1; i >= 0; --i) {
+            if (confirmedZero.contains(out.at(i).id))
+                out.removeAt(i);
+        }
+    }
+    return out;
 }
 
 int DatabaseManager::qtyLogForDate(int productId, const QDate &date, QString *err)

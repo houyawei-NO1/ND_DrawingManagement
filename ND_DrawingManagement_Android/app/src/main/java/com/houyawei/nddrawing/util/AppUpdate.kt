@@ -22,7 +22,8 @@ import java.nio.charset.StandardCharsets
 data class AppUpdateInfo(
     val version: String,
     val file: String,
-    val size: Long
+    val size: Long,
+    val changeLog: String = ""
 )
 
 object AppUpdate {
@@ -63,7 +64,8 @@ object AppUpdate {
                 AppUpdateInfo(
                     version = o.optString("version"),
                     file = o.optString("file"),
-                    size = o.optLong("size")
+                    size = o.optLong("size"),
+                    changeLog = o.optString("changelog")
                 )
             )
         } catch (e: Exception) {

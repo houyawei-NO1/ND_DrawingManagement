@@ -4,6 +4,7 @@
 #include "managepage.h"
 #include "settingsdialog.h"
 #include "toolspage.h"
+#include "techpage.h"
 #include "moldterminalpage.h"
 #include "moldquerypage.h"
 #include "cuttaskpage.h"
@@ -18,6 +19,7 @@
 #include "util/modelcodec.h"
 #include "util/autostart.h"
 #include "util/singleinstance.h"
+#include "util/ndcheckbox.h"
 
 #include <QCoreApplication>
 #include <QTimer>
@@ -49,6 +51,7 @@
 #include <QPdfDocument>
 #include <QPdfView>
 #include <QMouseEvent>
+#include <QShowEvent>
 #include <QInputDialog>
 #include <QSettings>
 #include <QPixmap>
@@ -93,6 +96,7 @@ const char *kGreen = "#43CF7C";
 MainWindow::MainWindow(QWidget *parent) : QWidget(parent)
 {
     setWindowFlags(Qt::FramelessWindowHint);
+    applyStyle(); // 先套全局 QSS：即使子页构造期进入同步等待，也不会画出默认浅色界面
     setWindowTitle(QStringLiteral("南都工作平台"));
     resize(1400, 860);
 
@@ -142,6 +146,7 @@ MainWindow::MainWindow(QWidget *parent) : QWidget(parent)
     m_managePage = new ManagePage(this);
     m_settingsPage = new SettingsDialog(this);
     m_toolsPage = new ToolsPage(this);
+    m_techPage = new TechPage(this);
     m_moldPage = new MoldTerminalPage(this);
     m_moldQueryPage = new MoldQueryPage(this);
     m_cutTaskPage = new CutTaskPage(this);
@@ -155,6 +160,8 @@ MainWindow::MainWindow(QWidget *parent) : QWidget(parent)
     m_stack->addWidget(m_moldPage);         // 5 模具端子录入
     m_stack->addWidget(m_cutTaskPage);      // 6 下线任务
     m_stack->addWidget(m_moldQueryPage);    // 7 模具端子查询
+    m_stack->addWidget(m_techPage);         // 8 技术板块
+    m_stack->setCurrentIndex(0);            // 防御性固定启动页：图纸查询
 
     // 管理页「修改」→ 跳转录入页编辑
     connect(m_managePage, &ManagePage::requestEditProduct, this, [this](int pid) {
@@ -192,19 +199,26 @@ MainWindow::MainWindow(QWidget *parent) : QWidget(parent)
     connect(m_settingsPage, &SettingsDialog::databaseRestored, this, [this] {
         reloadTable();
     });
-    // 客户端在「服务器连接」页改了地址后刷新标题栏
+    // 客户端在「服务器连接/本机角色」页改了地址后：立即刷新标题栏，并重新探测服务器、
+    // 重载图纸列表。改完新 IP 不必重启，也不用手动刷新即可看到是否连上新服务器。
     connect(m_settingsPage, &SettingsDialog::serverAddressChanged, this, [this] {
         updateServerInfo();
+        if (DatabaseManager::isServer()) return; // 服务器主机改的是监听端口，不涉及远端探测
+        // reloadTable() 内部已经 ping；这里不要再单独 ping，避免两次 3 秒嵌套事件循环叠加
+        QTimer::singleShot(0, this, [this] {
+            reloadTable();                          // 用新地址探测并重新拉取图纸
+            refreshSyncStatus();                    // 以 reloadTable() 后的 reachable 为准
+        });
     });
     // 「本机角色」页切换角色后重启：服务启停、数据库来源都要按新角色重新初始化
     connect(m_settingsPage, &SettingsDialog::roleChanged, this, [this] {
         restartApplication();
     });
 
-    applyStyle();
     syncMenuButtons(0);  // 初始落在图纸查询页：一级选中图纸、显示二级栏
     m_currentCat.clear(); // 默认「所有类别」：不限分类（与手机端首页一致）
-    reloadTable();
+    // 首轮加载放到 showEvent 之后：ping 走同步 QEventLoop，过早触发会在首帧绘制前
+    // 卡住 3 秒，用户会先看到空白/半初始化页面。样式放到构造函数末尾统一应用。
 
     buildLoginOverlay();
 
@@ -223,21 +237,21 @@ MainWindow::MainWindow(QWidget *parent) : QWidget(parent)
 
     // 状态栏：服务器显示手机同步进度，客户端显示数据来源
     m_syncStatusLabel = new QLabel(DatabaseManager::isServer()
-        ? QStringLiteral("手机同步：暂无设备连接")
+        ? QStringLiteral("手机：暂无设备同步")
         : QStringLiteral("客户端：数据来自服务器主机"), this);
     m_syncStatusLabel->setObjectName(QStringLiteral("syncStatus"));
     m_syncStatusLabel->setStyleSheet(QStringLiteral(
         "background:#22293C;color:#8a90a6;padding:6px 14px;font-size:13px;"));
 
     // 状态栏中间：显示局域网内正在访问网页端的 IP（客户端模式下隐藏）
-    m_webStatusLabel = new QLabel(QStringLiteral("已连接网页端 IP：无"), this);
+    m_webStatusLabel = new QLabel(QStringLiteral("网页端：暂无 IP 连接"), this);
     m_webStatusLabel->setObjectName(QStringLiteral("webStatus"));
     m_webStatusLabel->setStyleSheet(QStringLiteral(
         "background:#22293C;color:#8a90a6;padding:6px 14px;font-size:13px;"));
     m_webStatusLabel->setVisible(DatabaseManager::isServer());
 
     // 状态栏右侧：服务器显示已连接客户端 IP（客户端模式下隐藏）
-    m_clientStatusLabel = new QLabel(QStringLiteral("已连接客户端：无"), this);
+    m_clientStatusLabel = new QLabel(QStringLiteral("客户端：暂无连接"), this);
     m_clientStatusLabel->setObjectName(QStringLiteral("clientStatus"));
     m_clientStatusLabel->setStyleSheet(QStringLiteral(
         "background:#22293C;color:#8a90a6;padding:6px 14px;font-size:13px;"));
@@ -258,7 +272,6 @@ MainWindow::MainWindow(QWidget *parent) : QWidget(parent)
 
     m_syncTimer = new QTimer(this);
     connect(m_syncTimer, &QTimer::timeout, this, &MainWindow::refreshSyncStatus);
-    m_syncTimer->start(1000);
 
     // 每日数量录入提醒：每分钟检查是否「刚跨过」设定时刻。
     // 启动晚于设定时刻不再补弹，避免每次打开程序都弹通知。
@@ -266,8 +279,9 @@ MainWindow::MainWindow(QWidget *parent) : QWidget(parent)
     m_notifyTimer = new QTimer(this);
     m_notifyTimer->setTimerType(Qt::PreciseTimer);
     connect(m_notifyTimer, &QTimer::timeout, this, &MainWindow::checkDailyQtyNotify);
+    connect(m_notifyTimer, &QTimer::timeout, this, &MainWindow::checkTechPlanNotify);
     m_notifyTimer->start(60 * 1000);
-    QTimer::singleShot(3000, this, &MainWindow::checkDailyQtyNotify);
+    // 启动后 3 秒的补检放到 startInitialLoad() 里，避免和首轮 ping 的嵌套事件循环撞在一起
 
     // 每日更新通知：每分钟检查是否「刚跨过」设定时刻，到点查服务器版本
     m_lastUpdateCheck = QDateTime::currentDateTime();
@@ -382,6 +396,7 @@ void MainWindow::buildTitleBar()
     };
     addMenuButton(QStringLiteral("图纸"), 0);
     addMenuButton(QStringLiteral("线束"), 1);
+    addMenuButton(QStringLiteral("技术"), 4);
     addMenuButton(QStringLiteral("工具"), 2);
     addMenuButton(QStringLiteral("网页"), -1);
     addMenuButton(QStringLiteral("设置"), 3);
@@ -509,11 +524,9 @@ void MainWindow::onPrimaryMenuClicked(int id)
     switch (id) {
     case 0: navigateToPage(0); break; // 图纸：默认图纸查询
     case 1: navigateToPage(7); break; // 线束：默认模具端子查询（免登录）
-    case 2:                           // 工具：只读查询，免登录
-        m_toolsPage->onPageShown();
-        navigateToPage(4, false);
-        break;
-    case 3: navigateToPage(3); break; // 设置：要求登录
+    case 2: navigateToPage(4, false); break; // 工具：只读查询，免登录；onPageShown 由 navigateToPage 统一调用
+    case 3: navigateToPage(3); break;        // 设置：免登录（原因见 navigateToPage 注释）
+    case 4: navigateToPage(8, false); break; // 技术：未登录只读，登录后增删改
     default: break;
     }
 }
@@ -523,10 +536,11 @@ void MainWindow::onSubMenuClicked(int page)
     navigateToPage(page);
 }
 
-// 统一页跳转：需要登录的页（1录入/2管理/3设置/5模具/6下线）未登录先弹验证。
+// 统一页跳转：需要登录的页只有 1录入/2管理/5模具端子管理/6下线任务。
+// 免登录：3设置（改本机配置，避免旧 IP 死锁）、4工具（只读查询）、7模具端子查询。
 void MainWindow::navigateToPage(int pageIndex, bool checkLogin)
 {
-    const bool needLogin = (pageIndex == 1 || pageIndex == 2 || pageIndex == 3 ||
+    const bool needLogin = (pageIndex == 1 || pageIndex == 2 ||
                             pageIndex == 5 || pageIndex == 6);
     if (checkLogin && needLogin && m_currentUser.isEmpty()) {
         m_pwdTargetPage = pageIndex;
@@ -536,8 +550,7 @@ void MainWindow::navigateToPage(int pageIndex, bool checkLogin)
             {6, QStringLiteral("线束部门验证")}, {7, QStringLiteral("线束部门验证")}
         };
         m_pwdTitle->setText(titles.value(pageIndex, QStringLiteral("登录验证")));
-        m_userEdit->clear();
-        m_pwdEdit->clear();
+        restoreLoginCredentials();
         m_pwdError->clear();
         m_pwdOverlay->showOverlay();
         m_userEdit->setFocus();
@@ -553,6 +566,7 @@ void MainWindow::navigateToPage(int pageIndex, bool checkLogin)
     if (pageIndex == 5) m_moldPage->onPageShown();
     if (pageIndex == 6) m_cutTaskPage->onPageShown();
     if (pageIndex == 7) m_moldQueryPage->onPageShown();
+    if (pageIndex == 8) m_techPage->onPageShown();
 
     m_stack->setCurrentIndex(pageIndex);
     syncMenuButtons(pageIndex);
@@ -567,6 +581,7 @@ void MainWindow::syncMenuButtons(int pageIndex)
     if (pageIndex == 3)      { primary = 3; showSub = false; }
     else if (pageIndex == 4) { primary = 2; showSub = false; }
     else if (pageIndex == 5 || pageIndex == 6 || pageIndex == 7) primary = 1;
+    else if (pageIndex == 8) { primary = 4; showSub = false; }
 
     if (QAbstractButton *b = m_menuGroup->button(primary))
         b->setChecked(true);
@@ -647,6 +662,8 @@ void MainWindow::updateServerInfo()
 void MainWindow::refreshSyncStatus()
 {
     if (!m_syncStatusLabel) return;
+    // 首轮 ping 走同步 QEventLoop；期间不要切换状态栏文案/内联样式，避免半初始化闪烁
+    if (m_initializing) return;
     // 客户端不跑同步服务：状态栏显示与服务器主机的连通情况
     if (!DatabaseManager::isServer()) {
         const bool ok = RemoteApiClient::instance().reachable();
@@ -664,11 +681,11 @@ void MainWindow::refreshSyncStatus()
     // 中间状态条：已连接网页端 IP（近 2 分钟内有网页请求即视为在线）
     const QStringList webIps = m_httpServer->webClients();
     if (webIps.isEmpty()) {
-        m_webStatusLabel->setText(QStringLiteral("已连接网页端 IP：无"));
+        m_webStatusLabel->setText(QStringLiteral("网页端：暂无 IP 连接"));
         m_webStatusLabel->setStyleSheet(
             "background:#22293C;color:#8a90a6;padding:6px 14px;font-size:13px;");
     } else {
-        m_webStatusLabel->setText(QStringLiteral("已连接网页端 IP（%1）：%2")
+        m_webStatusLabel->setText(QStringLiteral("网页端 IP（%1）已连接：%2")
                                       .arg(webIps.size()).arg(webIps.join(QStringLiteral("，"))));
         m_webStatusLabel->setStyleSheet(
             "background:#1E3B2C;color:#43CF7C;padding:6px 14px;font-size:13px;");
@@ -677,17 +694,22 @@ void MainWindow::refreshSyncStatus()
     // 右侧状态条：已连接客户端（近 2 分钟有活动即视为在线）
     const QList<LanHttpServer::ClientConn> cls = m_httpServer->clients();
     if (cls.isEmpty()) {
-        m_clientStatusLabel->setText(QStringLiteral("已连接客户端：无"));
+        m_clientStatusLabel->setText(QStringLiteral("客户端：暂无连接"));
         m_clientStatusLabel->setStyleSheet(
             "background:#22293C;color:#8a90a6;padding:6px 14px;font-size:13px;");
     } else {
         QStringList parts;
-        for (const LanHttpServer::ClientConn &c : cls)
-            parts.append(c.account.isEmpty()
-                ? c.ip
-                : QStringLiteral("%1（%2）").arg(c.account).arg(c.ip));
+        for (const LanHttpServer::ClientConn &c : cls) {
+            if (c.account.startsWith(QStringLiteral("设备:")))
+                parts.append(QStringLiteral("下线机设备 %1 已连接").arg(c.ip));
+            else if (c.account.isEmpty())
+                parts.append(QStringLiteral("客户端 %1 已连接（未登录）").arg(c.ip));
+            else
+                parts.append(QStringLiteral("客户端 %1 已连接，用户 %2 已登录")
+                                 .arg(c.ip, c.account));
+        }
         m_clientStatusLabel->setText(
-            QStringLiteral("已连接客户端（%1）：%2").arg(cls.size()).arg(parts.join(QStringLiteral("，"))));
+            QStringLiteral("客户端连接（%1）：%2").arg(cls.size()).arg(parts.join(QStringLiteral("，"))));
         m_clientStatusLabel->setStyleSheet(
             "background:#1E3B2C;color:#43CF7C;padding:6px 14px;font-size:13px;");
     }
@@ -697,7 +719,7 @@ void MainWindow::refreshSyncStatus()
         ? a.lastSeen.secsTo(QDateTime::currentDateTime()) : -1;
     // 单张大图传输可能超过 30s，放宽到 120s，避免传输途中被误判为「无设备」
     if (!a.active || secs < 0 || secs > 120) {
-        m_syncStatusLabel->setText(QStringLiteral("手机同步：暂无设备连接"));
+        m_syncStatusLabel->setText(QStringLiteral("手机：暂无设备同步"));
         m_syncStatusLabel->setStyleSheet(
             "background:#22293C;color:#8a90a6;padding:6px 14px;font-size:13px;");
         return;
@@ -706,7 +728,7 @@ void MainWindow::refreshSyncStatus()
     if (ip.startsWith(QStringLiteral("::ffff:")))
         ip = ip.mid(7);
     m_syncStatusLabel->setText(
-        QStringLiteral("已连接设备 %1｜%2（%3 秒前）").arg(ip, a.action).arg(secs));
+        QStringLiteral("手机 %1 已同步｜%2（%3 秒前）").arg(ip, a.action).arg(secs));
     m_syncStatusLabel->setStyleSheet(
         "background:#1E3B2C;color:#43CF7C;padding:6px 14px;font-size:13px;");
 }
@@ -774,7 +796,7 @@ void MainWindow::buildToolBar()
     connect(m_imgDrop, &OcrImageDrop::cleared, this, [this] { clearOcrSearch(); });
 
     // 默认搜索所有包含的型号；勾选后只显示与识别型号一模一样的记录
-    m_chkExactModel = new QCheckBox(QStringLiteral("型号一致"), bar);
+    m_chkExactModel = new NdCheckBox(QStringLiteral("型号一致"), bar);
     m_chkExactModel->setObjectName(QStringLiteral("chkExactModel"));
     m_chkExactModel->setToolTip(QStringLiteral(
         "不勾选：搜索所有包含识别型号的记录；勾选：只搜索型号完全一致的记录"));
@@ -1029,8 +1051,7 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
             // 未登录：打开登录卡，登录后回主界面（不再跳设置页，避免一登录就落到「服务器/客户端」切换）
             m_pwdTargetPage = 0;
             m_pwdTitle->setText(QStringLiteral("用户登录"));
-            m_userEdit->clear();
-            m_pwdEdit->clear();
+            restoreLoginCredentials();
             m_pwdError->clear();
             m_pwdOverlay->showOverlay();
             m_userEdit->setFocus();
@@ -1040,6 +1061,13 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
                                        QStringLiteral("确定退出当前账号 %1？").arg(m_currentUser))) {
                 m_currentUser.clear();
                 m_isAdmin = false;
+                // 主动退出后清掉记住的账号密码，避免下次启动又被自动登录回去
+                {
+                    QSettings s;
+                    s.remove(QStringLiteral("login/user"));
+                    s.remove(QStringLiteral("login/password"));
+                    s.sync();
+                }
                 DatabaseManager::instance().setCurrentOperator(QString());
                 m_entryPage->setCurrentUser(QString());
                 updateLoginLabel();
@@ -1256,6 +1284,23 @@ void MainWindow::positionOcrPopup()
 
 void MainWindow::reloadTable()
 {
+    // 客户端模式下先快速探测服务器（3 秒），连不上就别发 searchProducts 之类的请求——
+    // 那些请求走 RemoteApiClient 的同步嵌套 QEventLoop，默认 30 秒超时；构造/点击时
+    // 卡在里面会让界面处于半加载态，用户再点击就被嵌套事件循环重入，表现为「点一下就崩」。
+    // 快速失败时清空列表并给出明确提示，界面仍是完整可交互的（可进设置改服务器 IP）。
+    if (!DatabaseManager::isServer()) {
+        if (!RemoteApiClient::instance().ping()) {
+            m_products.clear();
+            m_table->clear();
+            m_table->setRowCount(0);
+            if (m_syncStatusLabel)
+                m_syncStatusLabel->setText(QStringLiteral(
+                    "客户端：连不上服务器 %1，请到「设置」修改服务器 IP 后重启")
+                    .arg(DatabaseManager::serverHost()));
+            return;
+        }
+    }
+
     const int dtype = m_cmbDrawingType->currentData().toInt();
     const QString kw = m_searchEdit->text().trimmed();
     // 搜索范围由选中的页签决定：「所有类别」搜索全部分类，具体分类只搜该分类
@@ -1917,6 +1962,34 @@ void MainWindow::restartApplication()
 }
 
 // ---------- 登录/验证：黑色半透明遮罩 + 账号密码卡 ----------
+void MainWindow::restoreLoginCredentials()
+{
+    if (!m_userEdit || !m_pwdEdit) return;
+    QSettings s;
+    m_userEdit->setText(s.value(QStringLiteral("login/user")).toString());
+    m_pwdEdit->setText(s.value(QStringLiteral("login/password")).toString());
+}
+
+// 启动时用上次保存的账号密码静默登录；失败时保持未登录，不弹窗挡住首屏
+void MainWindow::doLogin()
+{
+    if (!m_currentUser.isEmpty()) return;
+    QSettings s;
+    const QString user = s.value(QStringLiteral("login/user")).toString().trimmed();
+    const QString pwd = s.value(QStringLiteral("login/password")).toString();
+    if (user.isEmpty() || pwd.isEmpty()) return;
+    const QString role = DatabaseManager::instance().userRole(user, pwd);
+    if (role.isEmpty()) return;
+
+    if (m_pwdOverlay) m_pwdOverlay->hide();
+    m_currentUser = user;
+    m_isAdmin = (role == QLatin1String("admin"));
+    DatabaseManager::instance().setCurrentOperator(user);
+    if (m_entryPage) m_entryPage->setCurrentUser(user);
+    updateLoginLabel();
+    navigateToPage(0, false);
+}
+
 void MainWindow::buildLoginOverlay()
 {
     m_pwdOverlay = new OverlayMask(this);
@@ -1942,6 +2015,8 @@ void MainWindow::buildLoginOverlay()
     m_pwdEdit = new QLineEdit(card);
     m_pwdEdit->setEchoMode(QLineEdit::Password);
     m_pwdEdit->setPlaceholderText(QStringLiteral("密码"));
+    // 记住上次登录的账号密码，下次打开自动填好（只存本机，不上传）
+    restoreLoginCredentials();
 
     m_pwdError = new QLabel(card);
     m_pwdError->setObjectName(QStringLiteral("pwdError"));
@@ -1994,6 +2069,12 @@ void MainWindow::buildLoginOverlay()
         m_pwdOverlay->hide();
         m_currentUser = user;
         m_isAdmin = (role == QLatin1String("admin"));
+        {
+            QSettings s;
+            s.setValue(QStringLiteral("login/user"), user);
+            s.setValue(QStringLiteral("login/password"), m_pwdEdit->text());
+            s.sync();
+        }
         DatabaseManager::instance().setCurrentOperator(user);
         m_entryPage->setCurrentUser(user);
         updateLoginLabel();
@@ -2044,12 +2125,48 @@ void MainWindow::updateLoginLabel()
         m_moldPage->setLoggedIn(m_currentUser);
     if (m_cutTaskPage)
         m_cutTaskPage->setLoggedIn(m_currentUser);
+    if (m_techPage)
+        m_techPage->setLoggedIn(!m_currentUser.isEmpty());
     if (!m_loginLabel) return;
     if (m_currentUser.isEmpty())
         m_loginLabel->setText(QStringLiteral("未登录　点击登录"));
     else
         m_loginLabel->setText(QStringLiteral("已登录　%1%2").arg(m_currentUser)
                                   .arg(m_isAdmin ? QStringLiteral("（管理员）") : QString()));
+}
+
+void MainWindow::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    m_stack->setCurrentIndex(0); // 首帧也固定落在图纸查询页
+    if (m_initialLoadScheduled)
+        return;
+    m_initialLoadScheduled = true;
+    // 让 show() 的首帧先进入事件队列，再开始首轮探测/加载
+    QTimer::singleShot(0, this, [this] { startInitialLoad(); });
+}
+
+void MainWindow::startInitialLoad()
+{
+    if (m_initializing)
+        return;
+    m_initializing = true;
+    if (m_syncTimer)
+        m_syncTimer->stop();
+    // 先把首帧绘制排空：ping 是同步 QEventLoop，避免它抢在窗口第一次 paint 前面
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+
+    reloadTable();
+
+    m_initializing = false;
+    if (m_syncTimer)
+        m_syncTimer->start(1000);
+    refreshSyncStatus();
+    // 首轮加载结束后用保存的凭据静默登录；失败不弹窗，标题栏仍显示未登录
+    QTimer::singleShot(0, this, &MainWindow::doLogin);
+    // 首轮探测结束后再做启动补检，避免和 ping 的 3 秒等待重叠触发弹窗
+    QTimer::singleShot(3000, this, &MainWindow::checkDailyQtyNotify);
+    QTimer::singleShot(3200, this, &MainWindow::checkTechPlanNotify);
 }
 
 void MainWindow::resizeEvent(QResizeEvent *event)
@@ -2076,8 +2193,7 @@ void MainWindow::openQuantityEntry()
     if (m_currentUser.isEmpty()) {
         m_pwdTargetPage = 4;
         m_pwdTitle->setText(QStringLiteral("录入验证"));
-        m_userEdit->clear();
-        m_pwdEdit->clear();
+        restoreLoginCredentials();
         m_pwdError->clear();
         m_pwdOverlay->showOverlay();
         m_userEdit->setFocus();
@@ -2141,6 +2257,48 @@ void MainWindow::checkDailyQtyNotify()
     showDailyQtyNotify();
 }
 
+void MainWindow::checkTechPlanNotify()
+{
+    QSettings s;
+    if (!s.value(AutoStart::techNotifyEnabledKey(), false).toBool())
+        return;
+
+    const QDateTime now = QDateTime::currentDateTime();
+    const QTime target = AutoStart::configuredTechNotifyTime();
+    if (now.time() < target)
+        return;
+
+    const QString stamp = now.date().toString(Qt::ISODate) + QStringLiteral(" ")
+                        + target.toString(QStringLiteral("HH:mm"));
+    if (s.value(AutoStart::techNotifyStampKey()).toString() == stamp)
+        return;
+
+    const QJsonArray plans = DatabaseManager::instance().techQuery(
+        QStringLiteral("list_due_plans"), QJsonObject(), nullptr);
+    const QJsonArray issues = DatabaseManager::instance().techQuery(
+        QStringLiteral("list_due_issues"), QJsonObject(), nullptr);
+    if (plans.isEmpty() && issues.isEmpty())
+        return;
+
+    s.setValue(AutoStart::techNotifyStampKey(), stamp);
+    s.sync();
+
+    DataEntryNotify::Options opt;
+    opt.title = QStringLiteral("技术计划提醒");
+    opt.text = QStringLiteral("有 %1 个到期/逾期计划节点，%2 个到期/逾期项目问题")
+                   .arg(plans.size()).arg(issues.size());
+    opt.tip = QStringLiteral("点击「确 定」打开技术板块，点击「取 消」本次不处理");
+    DataEntryNotify *notify = new DataEntryNotify(opt, nullptr);
+    connect(notify, &DataEntryNotify::accepted, this, [this] {
+        navigateToPage(8, false);
+        if (m_techPage)
+            m_techPage->onPageShown();
+    });
+    connect(notify, &DataEntryNotify::accepted, notify, &QObject::deleteLater);
+    connect(notify, &DataEntryNotify::rejected, notify, &QObject::deleteLater);
+    notify->showAtBottomRight();
+}
+
 // 右下角更新通知：确认后走「检查更新」弹窗（可下载并安装）
 void MainWindow::showUpdateNotify(const UpdateInfo &info)
 {
@@ -2150,8 +2308,18 @@ void MainWindow::showUpdateNotify(const UpdateInfo &info)
     }
     DataEntryNotify::Options opt;
     opt.title = QStringLiteral("更新通知");
-    opt.text = QStringLiteral("服务器有新版本 %1，是否更新？").arg(info.version);
-    opt.tip = QStringLiteral("点击「确 定」打开更新窗口，可下载并立即安装");
+    QString log = info.changeLog.trimmed();
+    log.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    log.replace(QStringLiteral("\n\n"), QStringLiteral("\n"));
+    if (log.size() > 120)
+        log = log.left(120) + QStringLiteral("…");
+    opt.text = log.isEmpty()
+        ? QStringLiteral("服务器有新版本 %1，是否更新？").arg(info.version)
+        : QStringLiteral("服务器有新版本 %1，是否更新？\n更新内容：%2")
+              .arg(info.version, log);
+    opt.tip = log.isEmpty()
+        ? QStringLiteral("点击「确 定」打开更新窗口，可下载并立即安装")
+        : QStringLiteral("点击「确 定」查看完整更新日志并下载安装");
     opt.showCancel = true;
     DataEntryNotify *notify = new DataEntryNotify(opt, nullptr);
     m_updateNotify = notify;

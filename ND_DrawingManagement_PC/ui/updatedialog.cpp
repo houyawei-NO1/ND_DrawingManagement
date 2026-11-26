@@ -14,6 +14,7 @@
 #include <QFile>
 #include <QTimer>
 #include <QStandardPaths>
+#include <QScrollArea>
 #include <QMouseEvent>
 #include <QEvent>
 
@@ -47,7 +48,7 @@ UpdateDialog::UpdateDialog(QWidget *parent) : OverlayMask(parent)
 
     m_card = new QWidget(this);
     m_card->setObjectName(QStringLiteral("aboutCard"));
-    m_card->setFixedSize(480, 360);
+    m_card->setFixedSize(520, 470);
     QVBoxLayout *cl = new QVBoxLayout(m_card);
     cl->setContentsMargins(26, 22, 26, 20);
     cl->setSpacing(8);
@@ -62,6 +63,20 @@ UpdateDialog::UpdateDialog(QWidget *parent) : OverlayMask(parent)
     m_lblDetail->setObjectName(QStringLiteral("aboutInfo"));
     m_lblDetail->setWordWrap(true);
     cl->addWidget(m_lblDetail);
+
+    m_logArea = new QScrollArea(m_card);
+    m_logArea->setObjectName(QStringLiteral("updateLogArea"));
+    m_logArea->setWidgetResizable(true);
+    m_logArea->setFixedHeight(130);
+    m_logArea->setStyleSheet(QStringLiteral(
+        "QScrollArea#updateLogArea{background:#1B2233;border:1px solid #2C344A;border-radius:8px;}"));
+    m_lblChangeLog = new QLabel(m_logArea);
+    m_lblChangeLog->setObjectName(QStringLiteral("aboutInfo"));
+    m_lblChangeLog->setWordWrap(true);
+    m_lblChangeLog->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    m_lblChangeLog->setContentsMargins(10, 8, 10, 8);
+    m_logArea->setWidget(m_lblChangeLog);
+    cl->addWidget(m_logArea);
 
     m_lblStatus = new QLabel(m_card);
     m_lblStatus->setObjectName(QStringLiteral("updateStatus"));
@@ -148,6 +163,12 @@ void UpdateDialog::fillInfo(const UpdateInfo &info, const QString &err)
         lines.append(QStringLiteral("服务器版本：暂无安装包"));
     }
     m_lblDetail->setText(lines.join(QLatin1Char('\n')));
+    if (m_lblChangeLog) {
+        const QString log = info.changeLog.trimmed();
+        m_lblChangeLog->setText(log.isEmpty()
+            ? QStringLiteral("更新日志：暂无")
+            : QStringLiteral("更新日志：\n%1").arg(log));
+    }
 
     m_btnDownload->setText(QStringLiteral("下载新版本"));
     m_btnDownload->setVisible(false);
@@ -183,7 +204,7 @@ void UpdateDialog::onDownload()
     QDir().mkpath(dir);
     QString name = m_info.fileName;
     if (name.isEmpty())
-        name = QStringLiteral("ND_DrawingManagement_PC_Setup.exe");
+        name = QStringLiteral("南都工作平台_Setup.exe");
     const QString path = QDir(dir).filePath(name);
     if (QFile::exists(path) && !QFile::remove(path)) {
         m_lblStatus->setText(QStringLiteral("同名安装包已被占用，请先关闭或删除：%1").arg(path));

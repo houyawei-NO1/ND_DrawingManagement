@@ -2,6 +2,7 @@ ND_DrawingManagement_PC_autogen/timestamp: \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/QDate \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/QDateTime \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/QHash \
+	D:/Qt/6.8.3/mingw_64/include/QtCore/QJsonArray \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/QJsonObject \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/QList \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/QMap \
@@ -11,6 +12,7 @@ ND_DrawingManagement_PC_autogen/timestamp: \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/QPointer \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/QRect \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/QRegularExpression \
+	D:/Qt/6.8.3/mingw_64/include/QtCore/QSet \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/QSize \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/QSizeF \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/QString \
@@ -78,6 +80,7 @@ ND_DrawingManagement_PC_autogen/timestamp: \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/qiodevicebase.h \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/qiterable.h \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/qiterator.h \
+	D:/Qt/6.8.3/mingw_64/include/QtCore/qjsonarray.h \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/qjsonobject.h \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/qjsonvalue.h \
 	D:/Qt/6.8.3/mingw_64/include/QtCore/qlatin1stringview.h \
@@ -776,6 +779,8 @@ ND_DrawingManagement_PC_autogen/timestamp: \
 	E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/savingoverlay.h \
 	E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/settingsdialog.cpp \
 	E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/settingsdialog.h \
+	E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/techpage.cpp \
+	E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/techpage.h \
 	E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/toolspage.cpp \
 	E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/toolspage.h \
 	E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/updatedialog.cpp \

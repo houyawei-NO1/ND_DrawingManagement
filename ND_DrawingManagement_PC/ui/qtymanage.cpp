@@ -11,6 +11,9 @@
 #include <QHeaderView>
 #include <QPushButton>
 #include <QInputDialog>
+#include <QDateEdit>
+#include <QSpinBox>
+#include <QDate>
 #include <QEvent>
 
 QtyManageDialog::QtyManageDialog(QWidget *parent) : OverlayMask(parent)
@@ -25,7 +28,7 @@ QtyManageDialog::QtyManageDialog(QWidget *parent) : OverlayMask(parent)
 
     QWidget *card = new QWidget(this);
     card->setObjectName(QStringLiteral("aboutCard"));
-    card->setFixedSize(760, 560);
+    card->setFixedSize(760, 610);
     QVBoxLayout *cl = new QVBoxLayout(card);
     cl->setContentsMargins(22, 18, 22, 18);
     cl->setSpacing(12);
@@ -62,6 +65,37 @@ QtyManageDialog::QtyManageDialog(QWidget *parent) : OverlayMask(parent)
     tip->setObjectName(QStringLiteral("aboutInfo"));
     cl->addWidget(tip);
 
+    const QString inputQss = QStringLiteral(
+        "QDateEdit,QSpinBox{background:#242B3E;color:#FFFFFF;border:1px solid #4A5468;"
+        "border-radius:6px;padding:5px 8px;font-size:14px;}"
+        "QDateEdit:disabled,QSpinBox:disabled{color:rgba(255,255,255,0.45);}");
+
+    QHBoxLayout *addRow = new QHBoxLayout();
+    addRow->setSpacing(8);
+    addRow->addWidget(new QLabel(QStringLiteral("新增数量（可指定日期，数量可填 0）："), card));
+    m_addDate = new QDateEdit(QDate::currentDate(), card);
+    m_addDate->setDisplayFormat(QStringLiteral("yyyy-MM-dd"));
+    m_addDate->setCalendarPopup(true);
+    m_addDate->setFixedWidth(130);
+    m_addDate->setStyleSheet(inputQss);
+    m_addDate->setToolTip(QStringLiteral("选择要写入数量记录的日期；同一天已有记录时会提示是否覆盖"));
+    addRow->addWidget(m_addDate);
+    m_addQty = new QSpinBox(card);
+    m_addQty->setRange(0, 100000000);
+    m_addQty->setValue(0);
+    m_addQty->setFixedWidth(110);
+    m_addQty->setStyleSheet(inputQss);
+    m_addQty->setToolTip(QStringLiteral("数量可以填写 0，用于确认当天确实已无库存"));
+    addRow->addWidget(m_addQty);
+    addRow->addStretch();
+    m_btnAddLog = new QPushButton(QStringLiteral("新增数量"), card);
+    m_btnAddLog->setObjectName(QStringLiteral("btnEntry"));
+    m_btnAddLog->setCursor(Qt::PointingHandCursor);
+    m_btnAddLog->setEnabled(false);
+    addRow->addWidget(m_btnAddLog);
+    cl->addLayout(addRow);
+    connect(m_btnAddLog, &QPushButton::clicked, this, &QtyManageDialog::onAddQtyLog);
+
     m_logTable = new QTableWidget(0, 3, card);
     m_logTable->setObjectName(QStringLiteral("productTable"));
     m_logTable->setHorizontalHeaderLabels({QStringLiteral("录入日期"),
@@ -96,6 +130,8 @@ void QtyManageDialog::loadProduct(int productId)
     m_curQtyLabel->setText(QString::number(p.qty));
     m_minEdit->setText(QString::number(p.minQty));
     m_maxEdit->setText(QString::number(p.maxQty));
+    if (m_btnAddLog)
+        m_btnAddLog->setEnabled(true);
     reloadLogs();
 }
 
@@ -152,6 +188,65 @@ void QtyManageDialog::reloadLogs()
             reloadLogs();
         });
     }
+}
+
+void QtyManageDialog::onAddQtyLog()
+{
+    if (m_pid <= 0 || !m_addDate || !m_addQty)
+        return;
+
+    const QDate date = m_addDate->date();
+    if (!date.isValid()) {
+        NdMessageBox::warning(this, QStringLiteral("新增数量"),
+                              QStringLiteral("请选择有效日期。"));
+        return;
+    }
+    const int qty = m_addQty->value();
+    const QString day = date.toString(QStringLiteral("yyyy-MM-dd"));
+
+    QString err;
+    const QList<QtyLog> logs = DatabaseManager::instance().qtyLogsOf(m_pid, &err);
+    if (!err.isEmpty()) {
+        NdMessageBox::warning(this, QStringLiteral("读取失败"),
+                              QStringLiteral("无法检查该日期是否已有数量：%1").arg(err));
+        return;
+    }
+    bool exists = false;
+    int oldQty = 0;
+    for (const QtyLog &l : logs) {
+        if (l.recordDate == date) {
+            exists = true;
+            oldQty = l.qty;
+            break;
+        }
+    }
+    if (exists && oldQty != qty
+        && !NdMessageBox::question(this, QStringLiteral("覆盖确认"),
+                                   QStringLiteral("%1 已有数量 %2，是否覆盖为 %3？")
+                                       .arg(day).arg(oldQty).arg(qty)))
+        return;
+
+    err.clear();
+    if (!DatabaseManager::instance().addQtyLog(m_pid, qty, date, &err)) {
+        NdMessageBox::warning(this, QStringLiteral("新增失败"),
+                              err.isEmpty() ? QStringLiteral("数量记录写入失败") : err);
+        return;
+    }
+
+    const Product p = DatabaseManager::instance().productById(m_pid);
+    err.clear();
+    if (!DatabaseManager::instance().updateQuantities(m_pid, qty, p.minQty, p.maxQty, &err, false)) {
+        reloadLogs();
+        NdMessageBox::warning(this, QStringLiteral("部分成功"),
+                              QStringLiteral("数量记录已写入，但当前数量同步失败：%1")
+                                  .arg(err.isEmpty() ? QStringLiteral("未知错误") : err));
+        return;
+    }
+
+    m_curQtyLabel->setText(QString::number(qty));
+    reloadLogs();
+    NdMessageBox::information(this, QStringLiteral("已新增"),
+                              QStringLiteral("%1 数量已写入：%2").arg(day).arg(qty));
 }
 
 void QtyManageDialog::onSaveSafe()

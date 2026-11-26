@@ -39,6 +39,21 @@ private slots:
     // 批次管理
     void onDeleteBatch();
     void refreshBatchTable();
+    // 计划表管理
+    void onCreatePlan();
+    void onPlanTableClicked(int row, int column);
+    void onPlanToggleDispatching();
+    void onPlanDelete();
+    void onPlanCellChanged(int row, int column);
+    void refreshPlanTable();
+    void onBatchSearch();
+    void onPlanSearch();
+    // 已导入线束 / 历史计划（左侧列表 + 右侧明细）
+    void onTabChanged(int index);
+    void onHarnessViewSearch();
+    void onHarnessListClicked(int row, int column);
+    void onHistorySearch();
+    void onHistoryPlanClicked(int row, int column);
     // 派单规则
     void onRuleAdd();      // 新增规则（始终插入一条新规则）
     void onRuleSave();     // 保存修改（仅对表格中选中的规则生效）
@@ -51,9 +66,15 @@ private:
     QWidget *buildImportTab();
     QWidget *buildTaskTab();
     QWidget *buildRuleTab();
+    QWidget *buildHarnessViewTab();   // 已导入线束：左侧型号列表 + 右侧明细
+    QWidget *buildHistoryPlanTab();   // 历史计划：左侧计划列表 + 右侧计划内容
     void refreshBatches();
     void refreshTasks();
     void refreshRules();
+    void refreshHarnessList();
+    void refreshHarnessDetail();
+    void refreshHistoryPlanList();
+    void refreshHistoryDetail();
     void updateRuleInputs();   // 线径用范围输入，其余字段用匹配方式+匹配值
     void updateRuleButtons();  // 按「是否选中规则 / 是否登录」刷新按钮可用状态
     bool collectRuleForm(CutRule *rule);   // 读取表单，失败时弹提示并返回 false
@@ -76,8 +97,19 @@ private:
     QPushButton *m_btnBatchDelete = nullptr;
     QPushButton *m_btnBatchRefresh = nullptr;
     QLabel *m_lblBatchInfo = nullptr;
+    QLineEdit *m_edtBatchSearch = nullptr;   // 已导入线束搜索（型号/批次号/来源文件）
+    // 计划表管理（由已导入线束创建）
+    QPushButton *m_btnCreatePlan = nullptr;
+    QTableWidget *m_planTable = nullptr;
+    QLineEdit *m_edtPlanSearch = nullptr;    // 生产计划搜索（型号/日期）
+    QPushButton *m_btnPlanToggle = nullptr;
+    QPushButton *m_btnPlanDelete = nullptr;
+    QLabel *m_lblPlanInfo = nullptr;
+    int m_selectedPlanId = 0;
+    QList<CutPlan> m_plans;
 
     // 任务/派工 Tab
+    QComboBox *m_cmbPlan = nullptr;       // 计划筛选：全部 / 按计划
     QComboBox *m_cmbBatch = nullptr;
     QComboBox *m_cmbMachine = nullptr;
     QComboBox *m_cmbStatus = nullptr;
@@ -89,7 +121,6 @@ private:
     // 智能分配预览：id=0 的虚拟任务行，机台列可改，确认后才写库
     QList<CutTask> m_previewTasks;
     int m_previewBatchId = 0;
-    int m_previewQty = 1;
 
     // 派单规则 Tab
     QWidget *m_widgetRuleRange = nullptr;    // 线径范围行（仅线径字段显示）
@@ -109,6 +140,21 @@ private:
     int m_editingRuleId = 0;        // >0 表示正在编辑已有规则
     int m_editingRuleEnabled = 1;   // 正在编辑规则的启用状态，保存时原样带回
     bool m_ruleEditable = false;    // 已登录才允许增删改
+
+    // 已导入线束查看 Tab（左侧型号列表 + 右侧明细）
+    QTableWidget *m_harnessListTable = nullptr;
+    QTableWidget *m_harnessDetailTable = nullptr;
+    QLineEdit *m_edtHarnessViewSearch = nullptr;
+    QLabel *m_lblHarnessViewInfo = nullptr;
+    int m_selectedHarnessId = 0;
+
+    // 历史计划 Tab（左侧非派工中/已完成计划 + 右侧计划内容）
+    QTableWidget *m_historyPlanTable = nullptr;
+    QTableWidget *m_historyDetailTable = nullptr;
+    QLineEdit *m_edtHistorySearch = nullptr;
+    QLabel *m_lblHistoryInfo = nullptr;
+    int m_selectedHistoryPlanId = 0;
+    QList<CutPlan> m_historyPlans;
 
     QString m_excelPath;
     QString m_currentUser;

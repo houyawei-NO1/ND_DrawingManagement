@@ -32,7 +32,7 @@ if "%VER%"=="" (
     pause >nul
     exit /b 1
 )
-set "SETUP=%INSTALLER_DIR%ND_DrawingManagement_PC_Setup_%VER%.exe"
+set "SETUP=%INSTALLER_DIR%南都工作平台_Setup_%VER%.exe"
 echo 版本号：%VER%（构建戳 %STAMP%）
 
 if not exist "%QTIFW_BIN%\binarycreator.exe" (

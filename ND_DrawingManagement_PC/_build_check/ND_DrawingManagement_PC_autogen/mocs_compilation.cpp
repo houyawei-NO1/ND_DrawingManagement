@@ -17,6 +17,7 @@
 #include "UYX5XTB5RZ/moc_qtymanage.cpp"
 #include "UYX5XTB5RZ/moc_roledialog.cpp"
 #include "UYX5XTB5RZ/moc_settingsdialog.cpp"
+#include "UYX5XTB5RZ/moc_techpage.cpp"
 #include "UYX5XTB5RZ/moc_toolspage.cpp"
 #include "UYX5XTB5RZ/moc_updatedialog.cpp"
 #include "KH43KSYMFX/moc_singleinstance.cpp"

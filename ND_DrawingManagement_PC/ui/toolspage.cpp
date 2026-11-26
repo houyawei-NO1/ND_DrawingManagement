@@ -6,6 +6,7 @@
 #include "server/updatemanager.h"
 #include "util/stocktypes.h"
 #include "util/autostart.h"
+#include "util/ndcheckbox.h"
 #include "ndmessagebox.h"
 #include "roundedmenu.h"
 #include "updatedialog.h"
@@ -488,7 +489,7 @@ QWidget *ToolsPage::buildAboutPage()
         logo->setPixmap(pm.scaled(60, 60, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     logo->setAlignment(Qt::AlignCenter);
 
-    QLabel *title = new QLabel(QStringLiteral("南都图纸管理"), card);
+    QLabel *title = new QLabel(QStringLiteral("南都工作平台"), card);
     title->setObjectName(QStringLiteral("aboutTitle"));
     title->setAlignment(Qt::AlignCenter);
 
@@ -592,6 +593,17 @@ QWidget *ToolsPage::buildAboutPage()
         QStringLiteral(
             "<p style='margin:3px 0;'>局域网内在线查看产品详情与图纸，并统计产品库存。</p>"));
 
+    addBlock(QStringLiteral("下线机设备端"),
+        QStringLiteral(
+            "<p style='margin:3px 0;'><span style='color:#43CF7C;font-weight:bold;'>派工执行</span>　"
+            "从服务器拉取下线任务，按机台执行开始、填数、打印和完成上报。</p>"
+            "<p style='margin:3px 0;'><span style='color:#43CF7C;font-weight:bold;'>自动操作</span>　"
+            "对接现场下线软件自动填写数据；运行中居中提示，可按 ESC 中断。</p>"
+            "<p style='margin:3px 0;'><span style='color:#43CF7C;font-weight:bold;'>标签打印</span>　"
+            "TSPL 打印 40mm × 100mm 标签，字体最小 24 号，端子值支持两行显示，按线径分捆打印。</p>"
+            "<p style='margin:3px 0;'><span style='color:#43CF7C;font-weight:bold;'>自更新与日志</span>　"
+            "按机台号和设备密钥鉴权，上报打印与设备日志，可检查服务器新版本并覆盖安装。</p>"));
+
     addHeading(detail, dl, QStringLiteral("技术信息"));
 
     addBlock(QStringLiteral("开发与运行环境"),
@@ -603,6 +615,11 @@ QWidget *ToolsPage::buildAboutPage()
                        "HEIC 解码：libheif 1.23.7 + libde265 1.1.3（QLibrary 动态加载）<br>"
                        "图纸浏览：Qt Pdf / Qt PdfWidgets / Qt Svg<br>"
                        "安装包：Qt Installer Framework 4.11（binarycreator / windeployqt）"));
+    addBlock(QStringLiteral("下线机设备端"),
+        QStringLiteral("脚本与编译：AutoIt 3.3.16.1 / Aut2Exe，统一编译为 x86 exe，WinXP 与 Win10 共用<br>"
+                       "通信方式：HTTP REST（/api/device/auth、/api/data、/api/write、/api/update/device/*）<br>"
+                       "标签打印：TSPL · Deli DL-720C · 40mm × 100mm · 203dpi；Win32 Raw Printer 主链路<br>"
+                       "自更新：build_stamp 识别同日重编，校验 HTTP 200 / 文件大小 / PE 头后提权覆盖"));
     dl->addStretch(1);
 
     // 运行设置：开机启动（服务器强制）+ 每日数据录入通知（时间可调）
@@ -622,7 +639,7 @@ QWidget *ToolsPage::buildAboutPage()
     QLabel *runTitle = new QLabel(QStringLiteral("运行设置"), card);
     runTitle->setObjectName(QStringLiteral("aboutTechTitle"));
 
-    m_chkAutoRun = new QCheckBox(QStringLiteral("开机自动启动"), card);
+    m_chkAutoRun = new NdCheckBox(QStringLiteral("开机自动启动"), card);
     m_chkAutoRun->setStyleSheet(ctrlQss);
     m_chkAutoRun->setCursor(Qt::PointingHandCursor);
     m_chkAutoRun->setChecked(cfg.value(AutoStart::autoRunKey(), false).toBool());
@@ -639,7 +656,7 @@ QWidget *ToolsPage::buildAboutPage()
     autoRunTip->setObjectName(QStringLiteral("previewInfo"));
     autoRunTip->setWordWrap(true);
 
-    m_chkDailyNotify = new QCheckBox(QStringLiteral("数据录入通知"), card);
+    m_chkDailyNotify = new NdCheckBox(QStringLiteral("数据录入通知"), card);
     m_chkDailyNotify->setStyleSheet(ctrlQss);
     m_chkDailyNotify->setCursor(Qt::PointingHandCursor);
     m_chkDailyNotify->setChecked(cfg.value(AutoStart::notifyEnabledKey(), true).toBool());
@@ -662,7 +679,7 @@ QWidget *ToolsPage::buildAboutPage()
     notifyTip->setWordWrap(true);
 
     // 每日更新通知：到点查询服务器版本，有新版本时右下角提示是否更新
-    m_chkUpdateNotify = new QCheckBox(QStringLiteral("更新通知"), card);
+    m_chkUpdateNotify = new NdCheckBox(QStringLiteral("更新通知"), card);
     m_chkUpdateNotify->setStyleSheet(ctrlQss);
     m_chkUpdateNotify->setCursor(Qt::PointingHandCursor);
     m_chkUpdateNotify->setChecked(cfg.value(AutoStart::updateEnabledKey(), true).toBool());
@@ -681,6 +698,25 @@ QWidget *ToolsPage::buildAboutPage()
     updateTip->setObjectName(QStringLiteral("previewInfo"));
     updateTip->setWordWrap(true);
 
+    // 技术计划提醒：默认关闭，由技术人员按需勾选
+    m_chkTechNotify = new NdCheckBox(QStringLiteral("技术计划提醒"), card);
+    m_chkTechNotify->setStyleSheet(ctrlQss);
+    m_chkTechNotify->setCursor(Qt::PointingHandCursor);
+    m_chkTechNotify->setChecked(cfg.value(AutoStart::techNotifyEnabledKey(), false).toBool());
+
+    m_edtTechTime = new QTimeEdit(card);
+    m_edtTechTime->setDisplayFormat(QStringLiteral("HH:mm"));
+    m_edtTechTime->setTime(AutoStart::configuredTechNotifyTime());
+    m_edtTechTime->setFixedWidth(86);
+    m_edtTechTime->setEnabled(m_chkTechNotify->isChecked());
+    m_edtTechTime->setStyleSheet(m_edtNotifyTime->styleSheet());
+    m_edtTechTime->setToolTip(QStringLiteral(
+        "每天到该时刻检查到期或逾期项目计划、项目问题；仅在有事项时右下角提醒"));
+
+    QLabel *techTip = new QLabel(QStringLiteral("到点检查项目计划与问题，有到期/逾期事项时提醒"), card);
+    techTip->setObjectName(QStringLiteral("previewInfo"));
+    techTip->setWordWrap(true);
+
     QHBoxLayout *autoRunRow = new QHBoxLayout();
     autoRunRow->addWidget(m_chkAutoRun);
     autoRunRow->addWidget(autoRunTip, 1);
@@ -692,6 +728,10 @@ QWidget *ToolsPage::buildAboutPage()
     updateRow->addWidget(m_chkUpdateNotify);
     updateRow->addWidget(m_edtUpdateTime);
     updateRow->addWidget(updateTip, 1);
+    QHBoxLayout *techRow = new QHBoxLayout();
+    techRow->addWidget(m_chkTechNotify);
+    techRow->addWidget(m_edtTechTime);
+    techRow->addWidget(techTip, 1);
 
     QVBoxLayout *runLay = new QVBoxLayout();
     runLay->setContentsMargins(0, 0, 0, 0);
@@ -707,6 +747,7 @@ QWidget *ToolsPage::buildAboutPage()
     runLay->addLayout(autoRunRow);
     runLay->addLayout(notifyRow);
     runLay->addLayout(updateRow);
+    runLay->addLayout(techRow);
     runLay->addWidget(trayTip);
     cl->addLayout(runLay);
     cl->addSpacing(10);
@@ -745,6 +786,18 @@ QWidget *ToolsPage::buildAboutPage()
     connect(m_edtUpdateTime, &QTimeEdit::timeChanged, this, [this](const QTime &t) {
         QSettings s;
         s.setValue(AutoStart::updateTimeKey(), t.toString(QStringLiteral("HH:mm")));
+        s.sync();
+    });
+    connect(m_chkTechNotify, &QCheckBox::toggled, this, [this](bool on) {
+        if (m_edtTechTime)
+            m_edtTechTime->setEnabled(on);
+        QSettings s;
+        s.setValue(AutoStart::techNotifyEnabledKey(), on);
+        s.sync();
+    });
+    connect(m_edtTechTime, &QTimeEdit::timeChanged, this, [this](const QTime &t) {
+        QSettings s;
+        s.setValue(AutoStart::techNotifyTimeKey(), t.toString(QStringLiteral("HH:mm")));
         s.sync();
     });
 

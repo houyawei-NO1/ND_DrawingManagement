@@ -89,8 +89,10 @@ QStringList globNames(PackageKind k, PackageArch a)
         }
         return QStringList() << QStringLiteral("CutDevice_*.exe");
     }
-    // PC 安装包与设备端 exe 扩展名相同，按文件名前缀区分，避免互相删除
-    return QStringList() << QStringLiteral("ND_DrawingManagement_PC*.exe");
+    // PC 安装包与设备端 exe 扩展名相同，按文件名前缀区分，避免互相删除。
+    // b40 安装包改名为「南都工作平台_Setup_*.exe」，同时兼容旧名以便清理服务器上的旧包。
+    return QStringList() << QStringLiteral("南都工作平台*.exe")
+                         << QStringLiteral("ND_DrawingManagement_PC*.exe");
 }
 QString globName(PackageKind k, PackageArch a)
 {
@@ -98,7 +100,7 @@ QString globName(PackageKind k, PackageArch a)
     return l.isEmpty() ? QString() : l.first();
 }
 
-// 与 build_device.ps1 的输出名一致：下线机设备<yyyyMMdd-bXX>-x86/x64.exe。
+// 与 build_device.ps1 的输出名一致：下线机设备<yyyyMMdd>-x86.exe（b40 后不再带 -bXX）。
 // 兼容历史 CutDevice_…_x86.exe，两种分隔符（- 与 _）都接受。
 bool isDevicePackageNameForArch(const QString &name, PackageArch a)
 {
@@ -212,6 +214,8 @@ UpdateInfo infoFromJson(const QJsonObject &o)
     info.fileName = o.value(QStringLiteral("file")).toString();
     info.size = static_cast<qint64>(o.value(QStringLiteral("size")).toDouble());
     info.uploadedAt = o.value(QStringLiteral("uploaded_at")).toString();
+    info.changeLog = o.value(QStringLiteral("changelog")).toString();
+    info.webChangeLog = o.value(QStringLiteral("changelog_web")).toString();
     return info;
 }
 } // namespace
@@ -337,13 +341,22 @@ UpdateInfo UpdateManager::readLocalMeta(PackageKind kind, PackageArch arch)
 
 bool UpdateManager::writeLocalMeta(const QString &fileName, const QString &version,
                                    const QString &stamp, qint64 size, QString *err,
-                                   PackageKind kind, PackageArch arch)
+                                   PackageKind kind, PackageArch arch,
+                                   const QString &changeLog, const QString &webChangeLog)
 {
     const QString dir = packageDirectory();
     if (dir.isEmpty() || !QDir().mkpath(dir)) {
         if (err) *err = QStringLiteral("无法创建服务器安装包目录");
         return false;
     }
+    // 上传时留空则沿用该类型上一份元数据里的日志（不能让新版本丢失更新内容）
+    const UpdateInfo prev = readLocalMeta(kind, arch);
+    QString finalLog = changeLog.trimmed();
+    if (finalLog.isEmpty())
+        finalLog = prev.changeLog;
+    QString finalWeb = webChangeLog.trimmed();
+    if (finalWeb.isEmpty())
+        finalWeb = prev.webChangeLog;
     QJsonObject o;
     o[QStringLiteral("version")] = version;
     o[QStringLiteral("build_stamp")] = stamp;
@@ -353,6 +366,10 @@ bool UpdateManager::writeLocalMeta(const QString &fileName, const QString &versi
     o[QStringLiteral("size")] = size;
     o[QStringLiteral("uploaded_at")] =
         QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    o[QStringLiteral("changelog")] = finalLog;
+    // PC 与网页端共用安装包，但更新日志分开写：changelog=PC，changelog_web=网页
+    if (kind == PackageKind::Pc)
+        o[QStringLiteral("changelog_web")] = finalWeb;
     QFile f(metaFilePath(kind, arch));
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         if (err) *err = QStringLiteral("无法写入版本信息文件");
@@ -369,12 +386,12 @@ QString UpdateManager::packageVersion(const QString &srcPath, PackageKind kind,
     Q_UNUSED(arch);
     if (kind == PackageKind::Pc)
         return instance().localVersion();
-    // 下线机 下线机设备20261119-b33-x86.exe（旧名 CutDevice_…_x86.exe 同样兼容）：
-    // 版本就是文件名里的完整构建号（含位数），不能只取日期，否则设备端会误判为同一版本
+    // 下线机 下线机设备20261120-x86.exe（b40 起不再带 -bXX；旧名 …-b33-x86.exe / CutDevice_…_x86.exe 仍兼容）：
+    // 版本取文件名里的完整构建号（含位数），设备端 $gAppVer 也是这个格式，必须一致才能正确判断
     if (kind == PackageKind::Device) {
         const QString fn = QFileInfo(srcPath).fileName();
         QRegularExpression reFull(
-            QStringLiteral("(\\d{8}|\\d{4}-\\d{2}-\\d{2})-b\\d+(?:-x86|-x64)?"),
+            QStringLiteral("(\\d{8}|\\d{4}-\\d{2}-\\d{2})(?:-b\\d+)?(?:-x86|-x64)?"),
             QRegularExpression::CaseInsensitiveOption);
         const QRegularExpressionMatch mf = reFull.match(fn);
         if (mf.hasMatch())
@@ -409,7 +426,9 @@ QString UpdateManager::packageStamp(const QString &srcPath, PackageKind kind)
 bool UpdateManager::installLocalPackage(const QString &srcPath, const QString &version,
                                         const QString &stamp, QString *err,
                                         const std::function<void(int)> &progress,
-                                        PackageKind kind, PackageArch arch)
+                                        PackageKind kind, PackageArch arch,
+                                        const QString &changeLog,
+                                        const QString &webChangeLog)
 {
     const QFileInfo si(srcPath);
     if (!si.exists() || !si.isFile()) {
@@ -424,7 +443,7 @@ bool UpdateManager::installLocalPackage(const QString &srcPath, const QString &v
     if (kind == PackageKind::Device && arch != PackageArch::Unknown
         && !isDevicePackageNameForArch(name, arch)) {
         if (err) *err = QStringLiteral("下线机 %1 位安装包文件名须以 -%2.exe 结尾，"
-                                       "例如：下线机设备20261119-b33-%2.exe")
+                                       "例如：下线机设备20261120-%2.exe")
                             .arg(archTagOf(arch) == QLatin1String("x64")
                                      ? QStringLiteral("64") : QStringLiteral("32"),
                                  archTagOf(arch));
@@ -460,7 +479,7 @@ bool UpdateManager::installLocalPackage(const QString &srcPath, const QString &v
         if (fi.absoluteFilePath() != target)
             QFile::remove(fi.absoluteFilePath());
     }
-    return writeLocalMeta(name, version, stamp, si.size(), err, kind, arch);
+    return writeLocalMeta(name, version, stamp, si.size(), err, kind, arch, changeLog, webChangeLog);
 }
 
 QString UpdateManager::serverBaseUrl()
@@ -535,7 +554,8 @@ UpdateInfo UpdateManager::checkUpdate(QString *err, PackageKind kind, PackageArc
 
 bool UpdateManager::uploadPackage(const QString &srcPath, QString *err,
                                   const std::function<void(int)> &progress,
-                                  PackageKind kind, PackageArch arch) const
+                                  PackageKind kind, PackageArch arch,
+                                  const QString &changeLog, const QString &webChangeLog) const
 {
     const QFileInfo si(srcPath);
     if (!si.exists() || !si.isFile()) {
@@ -550,7 +570,7 @@ bool UpdateManager::uploadPackage(const QString &srcPath, QString *err,
     if (kind == PackageKind::Device && arch != PackageArch::Unknown
         && !isDevicePackageNameForArch(name, arch)) {
         if (err) *err = QStringLiteral("下线机 %1 位安装包文件名须以 -%2.exe 结尾，"
-                                       "例如：下线机设备20261119-b33-%2.exe")
+                                       "例如：下线机设备20261120-%2.exe")
                             .arg(archTagOf(arch) == QLatin1String("x64")
                                      ? QStringLiteral("64") : QStringLiteral("32"),
                                  archTagOf(arch));
@@ -559,7 +579,8 @@ bool UpdateManager::uploadPackage(const QString &srcPath, QString *err,
     const QString version = packageVersion(srcPath, kind, arch);
     const QString stamp = packageStamp(srcPath, kind);
     if (DatabaseManager::isServer())
-        return installLocalPackage(srcPath, version, stamp, err, progress, kind, arch);
+        return installLocalPackage(srcPath, version, stamp, err, progress, kind, arch,
+                                   changeLog, webChangeLog);
 
     const qint64 total = si.size();
     QFile in(srcPath);
@@ -582,6 +603,10 @@ bool UpdateManager::uploadPackage(const QString &srcPath, QString *err,
         p[QStringLiteral("chunk")] = QString::fromLatin1(chunk.toBase64());
         if (arch != PackageArch::Unknown)
             p[QStringLiteral("arch")] = archTagOf(arch);
+        if (offset == 0) {
+            p[QStringLiteral("changelog")] = changeLog;
+            p[QStringLiteral("changelog_web")] = webChangeLog;
+        }
         p[QStringLiteral("final")] = final;
         QString e;
         const QJsonObject res = postJson(QStringLiteral("/api/update/upload"), p, &e, 60000);

@@ -18,7 +18,6 @@ class QButtonGroup;
 class QPushButton;
 class QProgressBar;
 class LanHttpServer;
-enum class PackageArch;
 
 // 设置页：服务器主机显示全部管理 tab；客户端只显示「服务器连接」
 class SettingsDialog : public QWidget
@@ -72,14 +71,12 @@ private slots:
     void onUploadUpdatePackage();
     void onPickAndroidPackage();
     void onUploadAndroidPackage();
-    void onPickDeviceX86Package();
-    void onUploadDeviceX86Package();
-    void onPickDeviceX64Package();
-    void onUploadDeviceX64Package();
+    void onPickDevicePackage();
+    void onUploadDevicePackage();
 
 private:
-    void pickDevicePackage(PackageArch arch);
-    void uploadDevicePackage(PackageArch arch);
+    void pickDevicePackage();
+    void uploadDevicePackage();
     void buildFieldTab();
     void buildUserTab();
     void buildImportTab();
@@ -145,20 +142,21 @@ private:
     QLabel *m_lblUpdateFile = nullptr;
     QLabel *m_lblUpdateStatus = nullptr;
     QProgressBar *m_barUpdate = nullptr;
+    QPlainTextEdit *m_pcLogEdit = nullptr;
+    QPlainTextEdit *m_webLogEdit = nullptr;
     QString m_updateFilePath;
     bool m_updateInfoLoaded = false;
     // 手机 APK
     QLabel *m_lblMobileInfo = nullptr;
     QLabel *m_lblMobileFile = nullptr;
+    QPlainTextEdit *m_androidLogEdit = nullptr;
     QString m_androidFilePath;
 
-    // 下线机 Device (AutoIt exe)：32 位 / 64 位各自保存一份
-    QLabel *m_lblDeviceX86Info = nullptr;
-    QLabel *m_lblDeviceX86File = nullptr;
-    QString m_deviceX86FilePath;
-    QLabel *m_lblDeviceX64Info = nullptr;
-    QLabel *m_lblDeviceX64File = nullptr;
-    QString m_deviceX64FilePath;
+    // 下线机 Device (AutoIt exe)：统一只有一套 32 位包，XP / Win10 通用
+    QLabel *m_lblDeviceInfo = nullptr;
+    QLabel *m_lblDeviceFile = nullptr;
+    QPlainTextEdit *m_deviceLogEdit = nullptr;
+    QString m_deviceFilePath;
 
     // 导入
     QComboBox *m_cmbImportCat = nullptr;

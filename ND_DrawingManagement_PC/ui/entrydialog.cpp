@@ -58,6 +58,7 @@
 #include <QMenu>
 #include <QAction>
 #include <QCoreApplication>
+#include <QSignalBlocker>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -504,7 +505,8 @@ EntryDialog::EntryDialog(QWidget *parent) : QWidget(parent)
         setEntryTab(b->property("index").toInt()); // Ctrl+V 归属一并在 setEntryTab 里同步
     });
 
-    rebuildExtFields();
+    // 构造期不要拉 fieldConfigs：客户端错误 IP 时会同步等 8 秒，导致启动半初始化。
+    // 首次 showEvent 再加载特有字段。
 }
 
 // 切换「产品录入 / 数量录入」子菜单，并同步 Ctrl+V 归属。
@@ -552,6 +554,7 @@ void EntryDialog::onCategoryChanged(int) { rebuildExtFields(); }
 void EntryDialog::rebuildExtFields()
 {
     if (!m_form || m_extFirstRow < 0) return;
+    m_extFieldsReady = true;
 
     // 清掉上次插入的特有字段行（removeRow 会一并删除该行控件）
     const int old = m_extEdits.size();
@@ -985,6 +988,8 @@ void EntryDialog::searchOcrText(const QString &text)
 void EntryDialog::showEvent(QShowEvent *event)
 {
     QWidget::showEvent(event);
+    if (!m_extFieldsReady)
+        rebuildExtFields(); // 首次真正进入录入页才拉取 fieldConfigs
     setFocus();
     // 首次进入时布局尚未完成，预览区还是默认小尺寸，按它缩放会导致图片很小；
     // 延后到布局结束后再按实际尺寸重绘预览
@@ -1030,7 +1035,11 @@ void EntryDialog::resetForm()
     clearFilePreview();   // 预览区、文件名、删除键一并复位
     refreshAttachList();  // 缩略图条随之为空并隐藏
 
-    m_cmbCategory->setCurrentIndex(0);
+    {
+        // 重置到「全部」不要触发 onCategoryChanged 再拉一次 fieldConfigs
+        QSignalBlocker blocker(m_cmbCategory);
+        m_cmbCategory->setCurrentIndex(0);
+    }
     clearSupplement();
 }
 

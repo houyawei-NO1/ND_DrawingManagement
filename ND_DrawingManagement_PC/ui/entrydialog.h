@@ -135,6 +135,7 @@ private:
     QFormLayout *m_form = nullptr;    // 主表单布局（特有字段动态插入其中）
     int m_extFirstRow = -1;           // 特有字段插入的起始行
     QList<QPair<QString, QLineEdit *>> m_extEdits; // fieldKey -> 输入框
+    bool m_extFieldsReady = false;  // 特有字段是否已加载（构造期不联网，首次显示时再加载）
 
     QString m_pickedFile;    // 当前预览/识别的那张
     QStringList m_pickedFiles; // 全部待保存图纸（多附件，含 m_pickedFile）

@@ -1,5 +1,6 @@
 #include "moldquerypage.h"
 #include "db/databasemanager.h"
+#include "server/remoteapiclient.h"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -101,6 +102,15 @@ void MoldQueryPage::onSearch()
 
 void MoldQueryPage::refreshTable()
 {
+    // 客户端离线时直接给提示，不要发 8 秒同步 HTTP；否则未登录点「线束」会明显卡顿
+    if (!DatabaseManager::isServer() && !RemoteApiClient::instance().reachable()) {
+        m_items.clear();
+        m_table->setRowCount(0);
+        if (m_lblInfo)
+            m_lblInfo->setText(QStringLiteral("尚未连接服务器，模具端子查询暂不可用"));
+        if (m_detail) m_detail->clear();
+        return;
+    }
     const QString kw = m_edtKeyword->text().trimmed();
     const QString type = m_cmbMachineType->currentData().toString();
     const QList<MoldItem> all = DatabaseManager::instance().moldSearch(kw, QStringLiteral("all"), 5000);

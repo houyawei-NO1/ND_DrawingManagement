@@ -65,7 +65,7 @@ RoleSelectDialog::RoleSelectDialog(const RoleChoice &current, QWidget *parent)
     title->setObjectName(QStringLiteral("roleTitle"));
     title->setAlignment(Qt::AlignCenter);
     QLabel *hint = new QLabel(
-        QStringLiteral("请选择这台电脑在图纸管理系统中的角色（整个系统只需一台服务器主机）："), card);
+        QStringLiteral("请选择这台电脑在南都工作平台中的角色（整个系统只需一台服务器主机）："), card);
     hint->setObjectName(QStringLiteral("roleHint"));
     hint->setWordWrap(true);
     cl->addWidget(title);

@@ -3,7 +3,7 @@
 Global $gToken = ""
 Global $gLastError = ""
 
-Global Const $T_COLS = 22
+Global Const $T_COLS = 23
 Global Const $T_ID = 0
 Global Const $T_SEQ = 1
 Global Const $T_BATCH = 2
@@ -26,6 +26,7 @@ Global Const $T_CREATED = 18
 Global Const $T_OPERATOR = 19
 Global Const $T_BATCHNO = 20
 Global Const $T_TASKNO = 21
+Global Const $T_PLAN = 22       ; 计划名称+日期（PC 端 cut_plan.name / plan_date，旧任务为空）
 
 Func _ResponseOk($sResp)
     Return _JsonGetBool($sResp, "ok", False)
@@ -98,6 +99,13 @@ Func _TaskFromJson($sObj)
     If $a[$T_BATCHNO] = "" Then $a[$T_BATCHNO] = $a[$T_BATCH]
     $a[$T_TASKNO] = _JsonGetString($sObj, "taskNo", "")
     If $a[$T_TASKNO] = "" Then $a[$T_TASKNO] = String($a[$T_ID])
+    ; 计划：PC 端 cut_plan.name + " / " + plan_date（与 CutPlan::label() 一致）；旧任务 planName 为空
+    Local $sPlanName = _JsonGetString($sObj, "planName", "")
+    If $sPlanName <> "" Then
+        $a[$T_PLAN] = $sPlanName & " / " & _JsonGetString($sObj, "planDate", "")
+    Else
+        $a[$T_PLAN] = ""
+    EndIf
     Return $a
 EndFunc
 
@@ -132,6 +140,33 @@ Func _ApiTasks(ByRef $aTasks)
     Return True
 EndFunc
 
+; 设备日志缓冲：先存内存，任务结束/定时再批量上传，避免每步都发 HTTP 拖慢自动化
+Global $gDeviceLogBuf[1] = [""]
+Global $gDeviceLogCount = 0
+
+Func _ApiDeviceLogBuffer($sLine)
+    If $sLine = "" Then Return
+    If $gDeviceLogCount >= UBound($gDeviceLogBuf) Then ReDim $gDeviceLogBuf[$gDeviceLogCount + 32]
+    $gDeviceLogBuf[$gDeviceLogCount] = $sLine
+    $gDeviceLogCount += 1
+    ; 累计 20 行先自动 flush 一次，避免长时间不上传
+    If $gDeviceLogCount >= 20 Then _ApiDeviceLogFlush()
+EndFunc
+
+; 把缓冲的日志一次性上报到服务器（每行一条 HTTP；服务端追加到滚动文件）
+Func _ApiDeviceLogFlush()
+    If $gToken = "" Or $gDeviceLogCount = 0 Then Return
+    Local $i, $sResp
+    For $i = 0 To $gDeviceLogCount - 1
+        Local $sBody = '{"token":"' & _JsonEscape($gToken) & _
+            '","action":"cut_write","op":"device_log","line":"' & _JsonEscape($gDeviceLogBuf[$i]) & '"}'
+        _HttpPost(_Url("/api/write"), $sBody, $sResp)   ; 失败静默
+    Next
+    ReDim $gDeviceLogBuf[1]
+    $gDeviceLogBuf[0] = ""
+    $gDeviceLogCount = 0
+EndFunc
+
 Func _ApiWrite($sOp, $sExtra, ByRef $sResp)
     If Not _EnsureToken() Then Return SetError(1, 0, False)
     Local $sBody = '{"token":"' & _JsonEscape($gToken) & '","action":"cut_write","op":"' & $sOp & '"' & $sExtra & '}'
@@ -150,8 +185,9 @@ Func _ApiWrite($sOp, $sExtra, ByRef $sResp)
     Return True
 EndFunc
 
-Func _ApiStart($iTaskId, $iMachineId, ByRef $sResp)
-    Local $sExtra = ',"taskId":' & $iTaskId & ',"machineId":' & $iMachineId
+Func _ApiStart($iTaskId, $iMachineId, ByRef $sResp, $sOperator = "")
+    Local $sExtra = ',"taskId":' & $iTaskId & ',"machineId":' & $iMachineId & _
+        ',"operator":"' & _JsonEscape($sOperator) & '"'
     Return _ApiWrite("start_task", $sExtra, $sResp)
 EndFunc
 

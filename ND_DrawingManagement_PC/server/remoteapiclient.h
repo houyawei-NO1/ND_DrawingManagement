@@ -74,11 +74,19 @@ public:
     bool updateMaterialCode(int productId, const QString &code, QString *err);
     bool updateQuantities(int productId, int qty, int minQty, int maxQty, QString *err,
                           bool logOp = true);
-    bool addQtyLog(int productId, int qty, const QDate &date, QString *err);
+    bool addQtyLog(int productId, int qty, const QDate &date, QString *err,
+                   bool logOp = true);
+    bool addBatchQtyOpLog(const QDate &date, int qtyCount, int zeroCount, QString *err);
     QList<QtyLog> qtyLogsOf(int productId, QString *err = nullptr) const;
     bool updateQtyLog(int logId, int qty, QString *err);
     bool deleteQtyLog(int logId, QString *err);
     int qtyLogForDate(int productId, const QDate &date) const;
+    bool setBatchQtyDate(const QDate &date, QString *err = nullptr);
+    QList<Product> qtyProductsMissingForDate(const QDate &date,
+                                             const QList<int> &presentIds) const;
+    QJsonArray techQuery(const QString &kind, const QJsonObject &args,
+                         QString *err = nullptr) const;
+    bool techWrite(const QString &kind, const QJsonObject &args, QString *err = nullptr);
     bool addDrawing(int productId, const QString &srcFile, int dtype,
                     const QDate &drawingDate, QString *err);
     bool updateDrawingMeta(int drawingId, int dtype, const QDate &drawingDate, QString *err);
@@ -113,6 +121,16 @@ public:
 
     // ---- 线束下线（只读 / 写入，与 DatabaseManager 同名方法对齐）----
     QList<CutBatch> cutBatches(QString *err = nullptr) const;
+    QList<CutPlan> cutPlans(QString *err = nullptr) const;
+    int cutCreatePlan(int harnessId, const QString &planDate, const QString &creator,
+                      QString *err, int quantity = 1);
+    bool cutDeletePlan(int planId, QString *err);
+    bool cutSetPlanDispatching(int planId, bool on, QString *err);
+    bool cutSetPlanQuantity(int planId, int quantity, QString *err);
+    bool cutPlanDispatchPreview(QList<CutTask> *tasks, int *fixedCount, int *balancedCount,
+                                QString *err, const QList<int> &allowedMachineIds = QList<int>(),
+                                const QStringList &enabledFields = CutRule::allFields());
+    bool cutCommitPlanDispatch(const QList<CutAssign> &assigns, QString *err);
     QList<CutItem> cutItems(int batchId, QString *err = nullptr) const;
     int cutImportBatch(const CutBatch &batch, const QList<CutItem> &items, QString *err);
     bool cutDeleteBatch(int batchId, QString *err);
@@ -130,8 +148,9 @@ public:
     bool cutCommitDispatch(int batchId, const QList<CutAssign> &assigns,
                            int quantity, QString *err);
     bool cutRetask(int taskId, int machineId, QString *err);
+    bool cutReopenTask(int taskId, QString *err);
     QList<CutTask> cutTasks(int batchId, int machineId, const QString &status,
-                            QString *err = nullptr) const;
+                            QString *err = nullptr, int planId = 0) const;
     bool cutFinishTask(int taskId, int doneQty, const QString &operatorName, QString *err);
 
 private:

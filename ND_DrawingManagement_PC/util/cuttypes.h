@@ -2,6 +2,7 @@
 #define CUTTYPES_H
 
 #include <QString>
+#include <QStringList>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QtGlobal>
@@ -71,6 +72,9 @@ struct CutTask
 {
     int id = 0;
     int batchId = 0;
+    int planId = 0;           // 所属生产计划；0=旧任务（计划表功能前）
+    QString planDate;         // 计划日期，用于任务号前段
+    QString planName;         // 计划名称（cut_plan.name，如 ND-HY-FT-F008 (D000)），设备端显示「计划」
     int itemId = 0;
     int machineId = 0;
     int quantity = 1;         // 任务数量
@@ -105,7 +109,7 @@ struct CutTask
         case 2: return QStringLiteral("进行中");
         case 3: return QStringLiteral("已完成");
         case 4: return QStringLiteral("已作废");
-        default: return QStringLiteral("待派工");
+        default: return QStringLiteral("待分配");
         }
     }
     QJsonObject toJson() const
@@ -113,6 +117,9 @@ struct CutTask
         QJsonObject o;
         o[QStringLiteral("id")] = id;
         o[QStringLiteral("batchId")] = batchId;
+        o[QStringLiteral("planId")] = planId;
+        o[QStringLiteral("planDate")] = planDate;
+        o[QStringLiteral("planName")] = planName;
         o[QStringLiteral("itemId")] = itemId;
         o[QStringLiteral("machineId")] = machineId;
         o[QStringLiteral("quantity")] = quantity;
@@ -144,6 +151,9 @@ struct CutTask
         CutTask t;
         t.id = o.value(QStringLiteral("id")).toInt();
         t.batchId = o.value(QStringLiteral("batchId")).toInt();
+        t.planId = o.value(QStringLiteral("planId")).toInt();
+        t.planDate = o.value(QStringLiteral("planDate")).toString();
+        t.planName = o.value(QStringLiteral("planName")).toString();
         t.itemId = o.value(QStringLiteral("itemId")).toInt();
         t.machineId = o.value(QStringLiteral("machineId")).toInt();
         t.quantity = o.value(QStringLiteral("quantity")).toInt();
@@ -172,16 +182,71 @@ struct CutTask
     }
 };
 
+// 生产计划：由「已导入线束」（母版）创建，型号+日期唯一标识一个计划。
+// dispatching=1 的计划参与智能分配；多个可同时派工中（合并所有明细一起负载均衡）。
+struct CutPlan
+{
+    int id = 0;
+    int harnessId = 0;        // 来源线束 cut_harness.id（母版明细）
+    QString name;             // 型号（冗余，来自线束）
+    QString planDate;         // 计划日期 yyyy-MM-dd
+    int dispatching = 0;      // 是否派工中
+    QString creator;
+    QString createdAt;
+    int totalRows = 0;        // 明细条数
+    int taskCount = 0;        // 已派工任务数（不是生产数量）
+    int quantity = 1;         // 该计划每条任务的生产数量（根数），计划表可改
+
+    QString label() const
+    {
+        return name + QStringLiteral(" / ") + planDate;
+    }
+    QJsonObject toJson() const
+    {
+        QJsonObject o;
+        o[QStringLiteral("id")] = id;
+        o[QStringLiteral("harnessId")] = harnessId;
+        o[QStringLiteral("name")] = name;
+        o[QStringLiteral("planDate")] = planDate;
+        o[QStringLiteral("dispatching")] = dispatching;
+        o[QStringLiteral("creator")] = creator;
+        o[QStringLiteral("createdAt")] = createdAt;
+        o[QStringLiteral("totalRows")] = totalRows;
+        o[QStringLiteral("taskCount")] = taskCount;
+        o[QStringLiteral("quantity")] = quantity;
+        return o;
+    }
+    static CutPlan fromJson(const QJsonObject &o)
+    {
+        CutPlan p;
+        p.id = o.value(QStringLiteral("id")).toInt();
+        p.harnessId = o.value(QStringLiteral("harnessId")).toInt();
+        p.name = o.value(QStringLiteral("name")).toString();
+        p.planDate = o.value(QStringLiteral("planDate")).toString();
+        p.dispatching = o.value(QStringLiteral("dispatching")).toInt();
+        p.creator = o.value(QStringLiteral("creator")).toString();
+        p.createdAt = o.value(QStringLiteral("createdAt")).toString();
+        p.totalRows = o.value(QStringLiteral("totalRows")).toInt();
+        p.taskCount = o.value(QStringLiteral("taskCount")).toInt();
+        p.quantity = o.value(QStringLiteral("quantity")).toInt(1);
+        return p;
+    }
+};
+
 // 智能分配预览中的一条「明细 → 机台」建议；确认派工前可在界面上改机台
 struct CutAssign
 {
     int itemId = 0;
     int machineId = 0;
+    int planId = 0;           // 所属计划；0=兼容旧的单线束派工
+    int quantity = 0;         // 该条任务的生产数量（根数）；0=按所属计划的 quantity
     QJsonObject toJson() const
     {
         QJsonObject o;
         o[QStringLiteral("itemId")] = itemId;
         o[QStringLiteral("machineId")] = machineId;
+        o[QStringLiteral("planId")] = planId;
+        o[QStringLiteral("quantity")] = quantity;
         return o;
     }
     static CutAssign fromJson(const QJsonObject &o)
@@ -189,6 +254,8 @@ struct CutAssign
         CutAssign a;
         a.itemId = o.value(QStringLiteral("itemId")).toInt();
         a.machineId = o.value(QStringLiteral("machineId")).toInt();
+        a.planId = o.value(QStringLiteral("planId")).toInt();
+        a.quantity = o.value(QStringLiteral("quantity")).toInt();
         return a;
     }
 };
@@ -241,6 +308,12 @@ struct CutRule
     // 线径规则一律按数值范围比对
     bool isRange() const { return field == QLatin1String("section"); }
 
+    static QStringList allFields()
+    {
+        return QStringList{QStringLiteral("section"), QStringLiteral("terminal"),
+                           QStringLiteral("seal"), QStringLiteral("color"),
+                           QStringLiteral("material")};
+    }
     static QString fieldText(const QString &f)
     {
         if (f == QLatin1String("section")) return QStringLiteral("线径(截面)");
@@ -327,17 +400,33 @@ inline bool cutRuleParseRange(const QString &text, double *lo, double *hi)
     return true;
 }
 
+// 取「A改B / A改为B」里真正参与业务匹配的编码 B：
+//   PP2011101改828904-1      → 828904-1
+//   PP2011101改为90115油嘴    → 90115油嘴
+// 取最后一个「改」之后的内容，自动覆盖「改」和「改为」两种写法。
+// 没有「改」时原样返回。表格显示仍用原始完整串，只有规则匹配用本函数的结果。
+inline QString cutEffectiveCode(const QString &text)
+{
+    const int idx = text.lastIndexOf(QStringLiteral("改"));
+    if (idx < 0) return text;
+    int start = idx + 1;
+    // 「改为」：跳过「为」字，只留后面的编码
+    if (text.mid(start, 1) == QStringLiteral("为")) ++start;
+    return text.mid(start).trimmed();
+}
+
 // 规则待匹配文本：按 field 取出明细中参与比对的内容。
 // 防水栓信息来自「左压前作业 / 右压前作业」两列，不掺入端子。
+// 「A改B」格式按 B 匹配（见 cutEffectiveCode），显示层不受影响。
 inline QString cutRuleHaystack(const CutItem &it, const QString &field)
 {
     if (field == QLatin1String("section"))  return it.section;
-    if (field == QLatin1String("terminal")) return it.terminalLeft + QLatin1Char(' ') + it.terminalRight;
-    if (field == QLatin1String("seal"))     return it.workLeft + QLatin1Char(' ') + it.workRight;
+    if (field == QLatin1String("terminal")) return cutEffectiveCode(it.terminalLeft) + QLatin1Char(' ') + cutEffectiveCode(it.terminalRight);
+    if (field == QLatin1String("seal"))     return cutEffectiveCode(it.workLeft) + QLatin1Char(' ') + cutEffectiveCode(it.workRight);
     if (field == QLatin1String("color"))    return it.color;
     if (field == QLatin1String("material")) return it.material;
     return it.section + QLatin1Char(' ')
-           + it.terminalLeft + QLatin1Char(' ') + it.terminalRight;
+           + cutEffectiveCode(it.terminalLeft) + QLatin1Char(' ') + cutEffectiveCode(it.terminalRight);
 }
 
 // 屏蔽类线束：端子 / 防水栓（压前作业） / 材质任一列含「屏蔽」，
@@ -350,7 +439,10 @@ inline bool cutItemHasShield(const CutItem &it)
         || cutRuleHaystack(it, QLatin1String("material")).contains(kw);
 }
 
-// 材料归组键：线径（截面）和线色都相同才算同一种材料，可放在同一台机台上生产
+// 材料归组键：线径（截面）+ 线色都相同才算同一种材料，可放在同一台机上生产。
+// 现实取舍：按「截面+颜色」归组会让各机台分线数量不均（如 90115 油堵规则把一组
+// 明细带到五号机），但每台机只需换少量线材、少换线。不要为了数量均衡把防水栓/端子
+// 也加进组键——那会让同一线材被拆散到多机，换线更频繁。
 inline QString cutMaterialKey(const CutItem &it)
 {
     return it.section.trimmed().toUpper() + QLatin1Char('|') + it.color.trimmed().toUpper();

@@ -16,6 +16,7 @@ class QPushButton;
 class QComboBox;
 class QTableWidget;
 class QCheckBox;
+class NdCheckBox;
 class QLabel;
 class QButtonGroup;
 class QTextBrowser;
@@ -35,6 +36,7 @@ class EntryDialog;
 class ManagePage;
 class SettingsDialog;
 class ToolsPage;
+class TechPage;
 class MoldTerminalPage;
 class MoldQueryPage;
 class CutTaskPage;
@@ -58,6 +60,7 @@ protected:
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    void showEvent(QShowEvent *event) override; // 首帧显示后再加载数据，避免半初始化态被绘制
     void changeEvent(QEvent *event) override; // 最大化/还原时重排左右比例
     bool eventFilter(QObject *watched, QEvent *event) override;
 
@@ -75,6 +78,7 @@ private slots:
     void refreshSyncStatus();   // 定时刷新局域网同步状态栏
     void checkDailyQtyNotify(); // 每分钟检查是否到每日数量录入提醒时间
     void checkUpdateNotify();   // 每分钟检查是否到每日更新通知时刻
+    void checkTechPlanNotify(); // 每分钟检查是否到技术计划提醒时刻
 
 private:
     void buildTitleBar();
@@ -86,10 +90,12 @@ private:
     void buildToolBar();
     void buildBody();
     void buildLoginOverlay();   // 登录验证：半透明遮罩 + 账号密码卡
+    void restoreLoginCredentials(); // 每次打开登录卡时回填上次保存的账号密码
     void doLogin();             // 登录成功后更新状态并跳转
     void updateLoginLabel();    // 刷新标题栏登录状态
     void restartApplication();  // 切换本机角色后重新启动程序使配置生效
     void reloadTable();
+    void startInitialLoad();            // 首帧后统一启动首轮探测/加载，冻结状态栏与通知
     void showProductDetail(int productId);
     void previewDrawing(const Drawing &d); // 把指定图纸加载到右侧预览区
     void updatePreviewPixmap();           // 按预览框当前尺寸重新缩放图片
@@ -112,6 +118,8 @@ private:
     bool m_dragging = false;
     QSystemTrayIcon *m_tray = nullptr;
     bool m_restarting = false; // 切换角色重启中：防止按钮连点启动多个进程
+    bool m_initialLoadScheduled = false; // 首帧 showEvent 后只排一次初始加载
+    bool m_initializing = false;         // 首轮探测期间冻结状态栏/通知，避免嵌套事件循环闪烁
 
     // 导航
     // 一级菜单 id：0图纸 1线束 2工具 3设置（网页为外链，id=-1 不进组）
@@ -128,7 +136,7 @@ private:
     QPushButton *m_btnSearch = nullptr;
     QComboBox *m_cmbDrawingType = nullptr;
     OcrImageDrop *m_imgDrop = nullptr;      // 工具栏「拖入图片」框
-    QCheckBox *m_chkExactModel = nullptr;   // 「型号一致」：勾选后只搜完全相同的型号
+    NdCheckBox *m_chkExactModel = nullptr;   // 「型号一致」：勾选后只搜完全相同的型号
     OcrResultPopup *m_ocrPopup = nullptr;   // 右侧半透明 OCR 结果浮层
     QProcess *m_ocrProc = nullptr;          // 当前 OCR 进程（换图时中止）
     QWidget *m_ocrResultBar = nullptr;      // 表格上方的搜索结果提示条
@@ -170,8 +178,8 @@ private:
     QLineEdit *m_userEdit = nullptr;
     QLineEdit *m_pwdEdit = nullptr;
     QLabel *m_pwdError = nullptr;
-    // 验证通过后进入的页面：1录入 2管理 3设置 4录入页的「数量录入」（工具页免验证）
-    int m_pwdTargetPage = 1;
+    // 验证通过后进入的页面：0图纸查询 1录入 2管理 3设置 4录入页的「数量录入」
+    int m_pwdTargetPage = 0;
 
     // 登录状态
     QLabel *m_loginLabel = nullptr;
@@ -207,6 +215,7 @@ private:
     ManagePage *m_managePage = nullptr;
     SettingsDialog *m_settingsPage = nullptr;
     ToolsPage *m_toolsPage = nullptr;
+    TechPage *m_techPage = nullptr;              // 技术板块（页8）
     MoldTerminalPage *m_moldPage = nullptr;      // 模具端子录入（页5）
     MoldQueryPage *m_moldQueryPage = nullptr;    // 模具端子查询（页7）
     CutTaskPage *m_cutTaskPage = nullptr;

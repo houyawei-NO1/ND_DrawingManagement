@@ -539,6 +539,12 @@
 			null
 		],
 		[
+			"E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/techpage.h",
+			"MU",
+			"UYX5XTB5RZ/moc_techpage.cpp",
+			null
+		],
+		[
 			"E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/toolspage.h",
 			"MU",
 			"UYX5XTB5RZ/moc_toolspage.cpp",
@@ -803,6 +809,11 @@
 		],
 		[
 			"E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/settingsdialog.cpp",
+			"MU",
+			null
+		],
+		[
+			"E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/techpage.cpp",
 			"MU",
 			null
 		],

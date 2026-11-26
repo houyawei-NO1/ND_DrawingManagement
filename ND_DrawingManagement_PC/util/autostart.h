@@ -25,10 +25,24 @@ inline QString updateTimeKey()    { return QStringLiteral("notify/updateTime"); 
 inline QString updateStampKey()   { return QStringLiteral("notify/updateLastStamp"); }
 inline QString defaultUpdateTime() { return QStringLiteral("09:00"); }
 
+// 技术计划提醒：默认关闭，由技术人员单独勾选
+inline QString techNotifyEnabledKey() { return QStringLiteral("notify/techPlanEnabled"); }
+inline QString techNotifyTimeKey()    { return QStringLiteral("notify/techPlanTime"); }
+inline QString techNotifyStampKey()   { return QStringLiteral("notify/techPlanLastStamp"); }
+inline QString defaultTechNotifyTime(){ return QStringLiteral("09:00"); }
+
 inline QTime configuredUpdateTime()
 {
     const QTime t = QTime::fromString(
         QSettings().value(updateTimeKey(), defaultUpdateTime()).toString(),
+        QStringLiteral("HH:mm"));
+    return t.isValid() ? t : QTime(9, 0);
+}
+
+inline QTime configuredTechNotifyTime()
+{
+    const QTime t = QTime::fromString(
+        QSettings().value(techNotifyTimeKey(), defaultTechNotifyTime()).toString(),
         QStringLiteral("HH:mm"));
     return t.isValid() ? t : QTime(9, 0);
 }

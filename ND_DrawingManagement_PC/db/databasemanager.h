@@ -5,6 +5,8 @@
 #include <QSqlDatabase>
 #include <QList>
 #include <QStringList>
+#include <QJsonArray>
+#include <QJsonObject>
 #include "model/product.h"
 #include "util/stocktypes.h"
 #include "util/chiptypes.h"
@@ -26,6 +28,8 @@ public:
     static QString defaultStorageRoot();
     static QString readStorageRoot();
     static void writeStorageRoot(const QString &root);
+    // 启动前检查服务器本机工作路径是否可用，避免新电脑误配置为服务器时直接退出
+    static bool localDatabaseReady(QString *err = nullptr);
 
     // 服务器 / 客户端角色：同一份程序靠本机配置区分，不编译两个版本
     static QString systemRole();                 // "server" / "client"
@@ -75,6 +79,13 @@ public:
 
     // ---- 线束下线：批次/明细/任务/机器 ----
     QList<CutBatch> cutBatches(QString *err = nullptr) const;
+    // 生产计划：由已导入线束创建，型号+日期；多个可同时派工中
+    QList<CutPlan> cutPlans(QString *err = nullptr) const;
+    int cutCreatePlan(int harnessId, const QString &planDate, const QString &creator,
+                      QString *err = nullptr, int quantity = 1);
+    bool cutDeletePlan(int planId, QString *err = nullptr);
+    bool cutSetPlanDispatching(int planId, bool on, QString *err = nullptr);
+    bool cutSetPlanQuantity(int planId, int quantity, QString *err = nullptr);
     QList<CutItem> cutItems(int batchId, QString *err = nullptr) const;
     // 导入：以批次名（型号）新建批次并写入明细；返回批次 id，失败 -1
     int cutImportBatch(const CutBatch &batch, const QList<CutItem> &items, QString *err = nullptr);
@@ -93,15 +104,28 @@ public:
     bool cutAutoDispatch(int batchId, int quantity, int *fixedCount, int *balancedCount,
                          QString *err = nullptr);
     // 智能分配预览：只计算建议机台（规则锁定 + 线径线色归组），不生成任务
+    bool cutComputeAssignments(int batchId, QList<CutAssign> *out, int *fixedCount,
+                               int *balancedCount, QString *err,
+                               const QList<CutPlan> &plans = QList<CutPlan>(),
+                               const QList<int> &allowedMachineIds = QList<int>(),
+                               const QStringList &enabledFields = CutRule::allFields()) const;
     bool cutAutoDispatchPreview(int batchId, QList<CutTask> *tasks,
                                 int *fixedCount, int *balancedCount, QString *err = nullptr) const;
+    // 多计划智能分配预览：所有 dispatching=1 的计划明细合并，跨计划负载均衡
+    bool cutPlanDispatchPreview(QList<CutTask> *tasks, int *fixedCount, int *balancedCount,
+                                QString *err = nullptr,
+                                const QList<int> &allowedMachineIds = QList<int>(),
+                                const QStringList &enabledFields = CutRule::allFields()) const;
+    bool cutCommitPlanDispatch(const QList<CutAssign> &assigns, QString *err = nullptr);
     // 确认派工：把预览建议（用户可改机台）一次性写成正式任务
     bool cutCommitDispatch(int batchId, const QList<CutAssign> &assigns,
                            int quantity, QString *err = nullptr);
     // 已派工但仍是「待生产」的任务，允许手动改派到另一台机台
     bool cutRetask(int taskId, int machineId, QString *err = nullptr);
+    // 已完成任务回退为待生产（机台端需重新刷新任务）
+    bool cutReopenTask(int taskId, QString *err = nullptr);
     QList<CutTask> cutTasks(int batchId, int machineId, const QString &status,
-                            QString *err = nullptr) const;
+                            QString *err = nullptr, int planId = 0) const;
     // 客户端回传：完成/部分完成一条任务，写回完成数量与操作员
     bool cutFinishTask(int taskId, int doneQty, const QString &operatorName,
                        QString *err = nullptr);
@@ -139,13 +163,22 @@ public:
     bool updateQuantities(int productId, int qty, int minQty, int maxQty,
                           QString *err = nullptr, bool logOp = true);
     // 追加一条数量录入记录（带日期，供后续日/周/月/年用量统计）
-    bool addQtyLog(int productId, int qty, const QDate &date, QString *err = nullptr);
+    // logOp=false 用于批量 OCR 导入：逐条不记操作日志，改由 addBatchQtyOpLog 汇总一条
+    bool addQtyLog(int productId, int qty, const QDate &date, QString *err = nullptr,
+                   bool logOp = true);
+    bool addBatchQtyOpLog(const QDate &date, int qtyCount, int zeroCount,
+                          QString *err = nullptr);
     // 查询某产品的数量日志（按日期倒序）；更新/删除某条数量日志
     QList<QtyLog> qtyLogsOf(int productId, QString *err = nullptr);
     bool updateQtyLog(int logId, int qty, QString *err = nullptr);
     bool deleteQtyLog(int logId, QString *err = nullptr);
     // 查询某产品在指定日期已录入的数量（取该日最新一条），无记录返回 -1
     int qtyLogForDate(int productId, const QDate &date, QString *err = nullptr);
+    // 批量数量导入：记录本次导入日期；列出历史有数量、但指定日期未录入的产品
+    bool setBatchQtyDate(const QDate &date, QString *err = nullptr);
+    QString batchQtyDate() const;
+    QList<Product> qtyProductsMissingForDate(const QDate &date,
+                                             const QList<int> &presentIds) const;
     QList<Drawing> drawingsOf(int productId, int drawingType = -1) const;
     Drawing drawingById(int id) const;
     QList<ChangeLog> changeLogsOf(int productId) const;
@@ -186,7 +219,13 @@ public:
     QString currentOperatorRaw() const;   // 未加工原值，供请求级作用域保存/还原
     bool addOpLog(const QString &action, const QString &model, const QString &name,
                   const QString &detail);
+    // 连接类事件每天每类只记一条，oper 单独指定，避免写成当前登录账号
+    bool addOpLogOncePerDay(const QString &action, const QString &name,
+                            const QString &oper, const QString &detail);
     QList<OpLog> opLogs(const QDateTime &since) const; // 近 N 天的操作，按时间倒序
+    // 设备端日志：写服务器「工作路径/数据库/设备日志.txt」，滚动覆盖（超 2MB 裁掉前半），
+    // 不进 op_log 表，避免 QT 用户日志页加载大量设备日志卡顿/崩溃
+    void appendDeviceLog(const QString &line);
     bool deleteOpLog(int id);
     bool clearOpLogs();
 
@@ -198,10 +237,16 @@ public:
     bool deleteUser(int id, QString *err = nullptr); // admin 不可删
     bool changeUserPassword(int id, const QString &newPassword, QString *err = nullptr);
 
+    // 技术板块：统一 JSON 读写，kind 由调用方指定，客户端自动转发到服务器
+    QJsonArray techQuery(const QString &kind, const QJsonObject &args,
+                         QString *err = nullptr);
+    bool techWrite(const QString &kind, const QJsonObject &args, QString *err = nullptr);
+
 private:
     explicit DatabaseManager(QObject *parent = nullptr);
     void createTables();
     void ensureProductColumns(); // 为已存在的库补齐新增列（数量三字段）
+    void ensureTechProjectColumns(); // 为已存在的 tech_project 表补齐 fold_state
     void ensureMoldColumns();    // 为已存在的 mold_item 表补齐新增列
     void migrateLegacyProductTable();  // 旧库 UNIQUE(category,material_code) 迁移为 UNIQUE(category,model)
     void renameDrawingsByNameModel();    // 存量图纸归档目录修正（保留原文件名，幂等）
@@ -215,9 +260,6 @@ private:
     void fixChipBrandCountry();        // 一次性订正初始表格把恩智浦（NXP）误记成德国的数据
     void migrateHwSwToExt();             // 历史控制器 product 列的硬件/软件版本迁移进 product_ext
     void loadExtFields(Product &p) const;
-    // 智能分配公共计算：规则锁定机台 + 线径线色归组，供预览与正式派工复用
-    bool cutComputeAssignments(int batchId, QList<CutAssign> *out,
-                               int *fixedCount, int *balancedCount, QString *err) const;
 
     QSqlDatabase m_db;
     QString m_storageRoot;

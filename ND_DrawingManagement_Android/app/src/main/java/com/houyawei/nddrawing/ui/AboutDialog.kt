@@ -57,6 +57,7 @@ fun AboutDialog(onDismiss: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var status by remember { mutableStateOf("") }
+    var updateLog by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var percent by remember { mutableStateOf(-1) }
     var apkFile by remember { mutableStateOf<File?>(null) }
@@ -65,6 +66,7 @@ fun AboutDialog(onDismiss: () -> Unit) {
         if (busy) return
         busy = true
         status = "正在检查更新…"
+        updateLog = ""
         percent = -1
         apkFile = null
         scope.launch {
@@ -76,6 +78,7 @@ fun AboutDialog(onDismiss: () -> Unit) {
                 is AppUpdate.CheckResult.Error ->
                     status = "检查失败：${r.message}\n请确认手机与电脑处于同一局域网。"
                 is AppUpdate.CheckResult.Ready -> {
+                    updateLog = r.info.changeLog.trim()
                     if (!AppUpdate.hasNewer(r.info.version)) {
                         status = "当前已是最新版本（${BuildConfig.BUILD_DATE}）。"
                     } else {
@@ -187,6 +190,18 @@ fun AboutDialog(onDismiss: () -> Unit) {
                             fontSize = 12.sp,
                             lineHeight = 18.sp,
                             textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
+                    if (updateLog.isNotEmpty()) {
+                        Text(
+                            "更新内容：\n$updateLog",
+                            color = Color(0xFF43CF7C),
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            modifier = Modifier.fillMaxWidth()
+                                .height(120.dp)
+                                .verticalScroll(rememberScrollState())
                         )
                         Spacer(Modifier.height(6.dp))
                     }

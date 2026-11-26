@@ -39,6 +39,7 @@ set(PROJECT_SOURCES
     ui/managepage.cpp
     ui/settingsdialog.cpp
     ui/toolspage.cpp
+    ui/techpage.cpp
     ui/moldterminalpage.cpp
     ui/moldquerypage.cpp
     ui/cuttaskpage.cpp
@@ -78,6 +79,7 @@ set(PROJECT_HEADERS
     ui/entrydialog.h
     ui/settingsdialog.h
     ui/toolspage.h
+    ui/techpage.h
     ui/moldterminalpage.h
     ui/moldquerypage.h
     ui/cuttaskpage.h

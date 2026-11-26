@@ -1410,9 +1410,53 @@ void MaterialCodeDialog::onApply()
             restoreOnCancel();
             return;
         }
+        // 记录本次批量数量导入日期：网页端据此判断哪些产品数量是陈旧的
+        db.setBatchQtyDate(logDate, nullptr);
+
+        // 历史有数量录入、但本次截图没有出现的产品，提醒用户确认是否为 0。
+        // presentIds 包含 OCR 已识别到的产品，即使数量为 0 也不重复询问。
+        QList<int> presentIds;
+        for (const Row &r : m_rows)
+            if (r.productId >= 0 && !presentIds.contains(r.productId))
+                presentIds.append(r.productId);
+        const QList<Product> missingProducts = db.qtyProductsMissingForDate(logDate, presentIds);
+        bool writeMissingZeros = false;
+        if (!missingProducts.isEmpty()) {
+            QStringList sample;
+            const int n = qMin(8, missingProducts.size());
+            for (int i = 0; i < n; ++i) {
+                const Product &mp = missingProducts.at(i);
+                sample << QStringLiteral("  · %1 %2 %3（当前 %4）")
+                          .arg(mp.materialCode, mp.name, mp.model).arg(mp.qty);
+            }
+            if (missingProducts.size() > n)
+                sample << QStringLiteral("  …… 另有 %1 个").arg(missingProducts.size() - n);
+            writeMissingZeros = NdMessageBox::question(
+                this, QStringLiteral("检测到未录入数量的产品"),
+                QStringLiteral("以下 %1 个产品之前有数量录入，但 %2 的截图中未识别到最新数量：\n%3\n\n"
+                               "请确认截图是否未截全，还是数量确实为 0。\n"
+                               "点击「确定」：为这些产品写入数量 0；\n"
+                               "点击「取消」：本次不写入，请稍后在图纸 / 图纸管理 / 数量管理中确认后手动修改。")
+                    .arg(missingProducts.size()).arg(dayText, sample.join(QStringLiteral("\n"))));
+        }
+
         saving.showBusy(); // 显示「正在保存至服务器，请勿操作」，随后同步写库
         int qtyUpdated = 0, codeUpdated = 0, skipped = 0, fail = 0, incomplete = 0, codeErr = 0;
         int byCodeMatched = 0;
+        int zeroUpdated = 0;
+        if (writeMissingZeros) {
+            for (const Product &mp : missingProducts) {
+                QString err;
+                if (db.updateQuantities(mp.id, 0, mp.minQty, mp.maxQty, &err, false)) {
+                    ++qtyUpdated;
+                    ++zeroUpdated;
+                    if (db.qtyLogForDate(mp.id, logDate) != 0)
+                        db.addQtyLog(mp.id, 0, logDate, nullptr, false);
+                } else {
+                    ++fail;
+                }
+            }
+        }
         for (const Row &r : m_rows) {
             if (r.byCode)
                 ++byCodeMatched;
@@ -1434,8 +1478,9 @@ void MaterialCodeDialog::onApply()
                     didSth = true;
                     // 按「所选日期」判断是否已录过这个数量：同一天重复应用不重复记，
                     // 换到新日期即使数量相同也会各记一条，保证每日都有记录。
+                    // 批量识别只记一条汇总日志，不逐条写「录入/修改每日数量」。
                     if (db.qtyLogForDate(r.productId, logDate) != r.qty)
-                        db.addQtyLog(r.productId, r.qty, logDate, nullptr);
+                        db.addQtyLog(r.productId, r.qty, logDate, nullptr, false);
                 } else {
                     ++fail;
                 }
@@ -1461,6 +1506,8 @@ void MaterialCodeDialog::onApply()
             if (!didSth)
                 ++skipped;
         }
+        if (qtyUpdated > 0)
+            db.addBatchQtyOpLog(logDate, qtyUpdated, zeroUpdated, nullptr);
         rebuildTable();
         const QString incompleteTip = incomplete > 0
             ? QStringLiteral("\n其中 %1 条来自截图截断，请对照结果表核对。").arg(incomplete)

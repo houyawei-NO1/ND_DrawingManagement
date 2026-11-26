@@ -6,6 +6,9 @@
 
 class QLabel;
 class QLineEdit;
+class QDateEdit;
+class QSpinBox;
+class QPushButton;
 class QTableWidget;
 
 // 数量管理：全屏半透明黑遮罩，查看/修改某产品每日录入数量与最小/最大数量
@@ -21,8 +24,9 @@ signals:
     void closed();
 
 private slots:
-    void onSaveSafe();   // 保存最小/最大数量
-    void reloadLogs();   // 刷新每日数量表
+    void onSaveSafe();    // 保存最小/最大数量
+    void onAddQtyLog();   // 新增指定日期的数量记录
+    void reloadLogs();    // 刷新每日数量表
     void closePanel();
 
 protected:
@@ -34,6 +38,9 @@ private:
     QLabel *m_curQtyLabel = nullptr;
     QLineEdit *m_minEdit = nullptr;
     QLineEdit *m_maxEdit = nullptr;
+    QDateEdit *m_addDate = nullptr;
+    QSpinBox *m_addQty = nullptr;
+    QPushButton *m_btnAddLog = nullptr;
     QTableWidget *m_logTable = nullptr;
 };
 
