@@ -67,6 +67,7 @@ protected:
 
 private:
     void setEntryTab(int idx);   // 切换「产品录入 / 数量录入」并同步 Ctrl+V 归属
+    void setProductTabText(const QString &text); // 同步产品页签文案（新增/修改）
     void rebuildExtFields();
     void clearSupplement();                  // 换图纸时清空上一张的补充信息
     void setPickedFile(const QString &path); // 设置图纸文件并刷新预览

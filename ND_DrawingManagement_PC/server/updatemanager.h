@@ -3,6 +3,7 @@
 
 #include <QString>
 #include <QStringList>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <functional>
 
@@ -24,6 +25,7 @@ struct UpdateInfo
     QString uploadedAt;
     QString changeLog;           // 该版本更新日志（上传时写入，留空沿用上一版本）
     QString webChangeLog;        // PC 安装包附带的网页端更新日志（与 PC 共用安装包）
+    QJsonArray history;          // 历史上传记录（含日期与各端日志），新记录在前
 };
 
 // 版本管理与安装包分发。

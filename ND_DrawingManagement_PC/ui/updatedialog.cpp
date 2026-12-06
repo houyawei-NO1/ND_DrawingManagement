@@ -67,7 +67,7 @@ UpdateDialog::UpdateDialog(QWidget *parent) : OverlayMask(parent)
     m_logArea = new QScrollArea(m_card);
     m_logArea->setObjectName(QStringLiteral("updateLogArea"));
     m_logArea->setWidgetResizable(true);
-    m_logArea->setFixedHeight(130);
+    m_logArea->setFixedHeight(190);   // 同时显示 PC 与网页端更新日志
     m_logArea->setStyleSheet(QStringLiteral(
         "QScrollArea#updateLogArea{background:#1B2233;border:1px solid #2C344A;border-radius:8px;}"));
     m_lblChangeLog = new QLabel(m_logArea);
@@ -164,10 +164,16 @@ void UpdateDialog::fillInfo(const UpdateInfo &info, const QString &err)
     }
     m_lblDetail->setText(lines.join(QLatin1Char('\n')));
     if (m_lblChangeLog) {
-        const QString log = info.changeLog.trimmed();
-        m_lblChangeLog->setText(log.isEmpty()
-            ? QStringLiteral("更新日志：暂无")
-            : QStringLiteral("更新日志：\n%1").arg(log));
+        const QString pcLog = info.changeLog.trimmed();
+        const QString webLog = info.webChangeLog.trimmed();
+        QStringList logs;
+        logs.append(pcLog.isEmpty()
+            ? QStringLiteral("PC 端更新日志：暂无")
+            : QStringLiteral("PC 端更新日志：\n%1").arg(pcLog));
+        logs.append(webLog.isEmpty()
+            ? QStringLiteral("网页端更新日志：暂无")
+            : QStringLiteral("网页端更新日志：\n%1").arg(webLog));
+        m_lblChangeLog->setText(logs.join(QStringLiteral("\n\n")));
     }
 
     m_btnDownload->setText(QStringLiteral("下载新版本"));

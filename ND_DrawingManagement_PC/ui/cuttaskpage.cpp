@@ -7,6 +7,8 @@
 
 #include <QDate>
 #include <QSet>
+#include <QButtonGroup>
+#include <QRadioButton>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
@@ -18,13 +20,16 @@
 #include <QDoubleSpinBox>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QListWidget>
 #include <QHeaderView>
 #include <QScrollBar>
+#include <QMenu>
 #include <QStyledItemDelegate>
 #include <QTimer>
 #include <QLabel>
 #include <QTextEdit>
 #include <QFileDialog>
+#include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QDateTime>
@@ -38,6 +43,12 @@
 #include <QDateEdit>
 #include <QSpinBox>
 #include <QFormLayout>
+#include <QDragEnterEvent>
+#include <QDragLeaveEvent>
+#include <QDropEvent>
+#include <QMimeData>
+#include <QUrl>
+#include <functional>
 
 namespace {
 // 与「图纸查询」表格一致：表头与单元格文字居中、浅灰
@@ -71,12 +82,43 @@ public:
         const QModelIndex idIndex = index.model()->index(index.row(), 0);
         const bool preview = idIndex.data(Qt::UserRole).toInt() > 0;
         const int taskId = idIndex.data(Qt::UserRole + 1).toInt();
-        const QString state = index.model()->index(index.row(), 14).data(Qt::DisplayRole).toString();
+        const QString state = index.model()->index(index.row(), 16).data(Qt::DisplayRole).toString();
         if (!preview && !(taskId > 0 && state == QStringLiteral("待生产")))
             return nullptr;
         QComboBox *cmb = new QComboBox(parent);
         for (const CutMachine &m : DatabaseManager::instance().cutMachines())
             cmb->addItem(m.name, m.id);
+        QTimer::singleShot(0, cmb, [cmb]() { cmb->showPopup(); });
+        return cmb;
+    }
+    void setEditorData(QWidget *editor, const QModelIndex &index) const override
+    {
+        if (QComboBox *cmb = qobject_cast<QComboBox *>(editor))
+            cmb->setCurrentText(index.data(Qt::DisplayRole).toString());
+    }
+    void setModelData(QWidget *editor, QAbstractItemModel *model,
+                      const QModelIndex &index) const override
+    {
+        if (QComboBox *cmb = qobject_cast<QComboBox *>(editor))
+            model->setData(index, cmb->currentText(), Qt::EditRole);
+    }
+};
+
+// 生产计划「任务组」列的编辑器：派工中的行可下拉改 A/B/C/D
+class PlanGroupComboDelegate : public QStyledItemDelegate
+{
+public:
+    explicit PlanGroupComboDelegate(QObject *parent = nullptr) : QStyledItemDelegate(parent) {}
+    QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &,
+                          const QModelIndex &index) const override
+    {
+        const QModelIndex dispIndex = index.model()->index(index.row(), 3);
+        if (dispIndex.data(Qt::DisplayRole).toString() != QStringLiteral("是"))
+            return nullptr;   // 未派工中的计划不允许改组
+        QComboBox *cmb = new QComboBox(parent);
+        for (const QString &g : {QStringLiteral("A"), QStringLiteral("B"),
+                                 QStringLiteral("C"), QStringLiteral("D")})
+            cmb->addItem(g);
         QTimer::singleShot(0, cmb, [cmb]() { cmb->showPopup(); });
         return cmb;
     }
@@ -370,9 +412,11 @@ private:
 // 智能分配前的机台勾选弹窗：只有这里能决定本次参与分配的机台，
 // 页面顶部的「机台」筛选框只是查看条件，不影响分配范围。
 // 「其他」（人工/手动下线）固定参与，不可取消。
-bool chooseDispatchMachines(QWidget *parent, QList<int> *outIds, QStringList *outFields)
+// outGroupByMaterial: true = 线材相同优先（同截面+颜色聚到同一台），false = 任务均衡
+bool chooseDispatchMachines(QWidget *parent, QList<int> *outIds, QStringList *outFields,
+                            bool *outGroupByMaterial)
 {
-    NdFormCard card(parent, QStringLiteral("智能分配 - 选择机台"), 360);
+    NdFormCard card(parent, QStringLiteral("智能分配 - 选择机台"), 520);
     QLabel *tip = new QLabel(QStringLiteral("勾选本次参与智能分配的机台（「其他」固定参与）："));
     tip->setWordWrap(true);
     card.content()->addWidget(tip);
@@ -401,9 +445,29 @@ bool chooseDispatchMachines(QWidget *parent, QList<int> *outIds, QStringList *ou
         card.content()->addWidget(cb);
     }
 
+    // 均衡模式：线材相同优先 或 任务均衡
+    QLabel *modeTip = new QLabel(QStringLiteral("分配模式："));
+    modeTip->setStyleSheet(QStringLiteral("color:rgba(255,255,255,0.9);font-size:13px;margin-top:10px;"));
+    card.content()->addWidget(modeTip);
+    QButtonGroup *modeGroup = new QButtonGroup(card.content());
+    auto *rbGroup = new QRadioButton(QStringLiteral("线材相同优先 — 同截面+颜色的线聚到同一台机，减少换线（推荐）"));
+    rbGroup->setChecked(true);
+    rbGroup->setStyleSheet(QStringLiteral(
+        "QRadioButton{color:rgba(255,255,255,0.9);font-size:13px;spacing:6px;background:transparent;}"
+        "QRadioButton::indicator{width:16px;height:16px;border:1px solid #4A5468;"
+        "border-radius:9px;background:#22293C;}"
+        "QRadioButton::indicator:checked{background:#43CF7C;border-color:#43CF7C;}"));
+    auto *rbBalance = new QRadioButton(QStringLiteral("任务均衡 — 每条线独立挑当前最闲的机台，负载最匀"));
+    rbBalance->setStyleSheet(rbGroup->styleSheet());
+    modeGroup->addButton(rbGroup, 1);
+    modeGroup->addButton(rbBalance, 2);
+    card.content()->addWidget(rbGroup);
+    card.content()->addWidget(rbBalance);
+
     QLabel *ruleTip = new QLabel(QStringLiteral(
         "派单规则字段（默认全部参与；取消勾选后该类规则本次不生效）："));
     ruleTip->setWordWrap(true);
+    ruleTip->setStyleSheet(QStringLiteral("margin-top:10px;"));
     card.content()->addWidget(ruleTip);
     const QList<QPair<QString, QString>> ruleFields = {
         {QStringLiteral("线径(截面)"), QStringLiteral("section")},
@@ -430,15 +494,20 @@ bool chooseDispatchMachines(QWidget *parent, QList<int> *outIds, QStringList *ou
         for (const auto &f : fieldBoxes)
             if (f.second->isChecked()) outFields->append(f.first);
     }
+    if (outGroupByMaterial) *outGroupByMaterial = (modeGroup->checkedId() == 1);
     return true;
 }
 // 当前处于「派工中」的计划集合：任务与派工页只统计这些计划的任务。
-// 历史计划/已完成计划的任务留在「历史计划」页看，不混进本页左下角数量。
-QSet<int> dispatchingPlanIds()
+// group 非空时只取该任务组；历史计划/已完成计划不混进本页。
+QSet<int> dispatchingPlanIds(const QString &group = QString())
 {
     QSet<int> ids;
-    for (const CutPlan &p : DatabaseManager::instance().cutPlans())
-        if (p.dispatching) ids.insert(p.id);
+    const QString g = group.trimmed().toUpper();
+    for (const CutPlan &p : DatabaseManager::instance().cutPlans()) {
+        if (!p.dispatching) continue;
+        if (!g.isEmpty() && p.taskGroup != g) continue;
+        ids.insert(p.id);
+    }
     return ids;
 }
 
@@ -448,6 +517,76 @@ void notifyDispatchChanged(QWidget *parent)
     NdMessageBox::information(parent, QStringLiteral("派工变动提醒"),
         QStringLiteral("派单任务有变动，请到机台端进入主界面进行数据更新。"));
 }
+// 下线表导入区整块接受 .xls/.xlsx 拖入；悬停时提示框与区域边框同步变绿。
+class ExcelDropArea : public QWidget
+{
+public:
+    using DropHandler = std::function<void(const QString &)>;
+
+    explicit ExcelDropArea(QWidget *parent = nullptr) : QWidget(parent)
+    {
+        setObjectName(QStringLiteral("excelDropArea"));
+        setAcceptDrops(true);
+        setAttribute(Qt::WA_StyledBackground, true);
+        applyHover(false);
+    }
+
+    DropHandler onFileDropped;
+
+protected:
+    void dragEnterEvent(QDragEnterEvent *event) override
+    {
+        if (firstExcelPath(event->mimeData()).isEmpty()) return;
+        applyHover(true);
+        event->acceptProposedAction();
+    }
+
+    void dragLeaveEvent(QDragLeaveEvent *event) override
+    {
+        applyHover(false);
+        QWidget::dragLeaveEvent(event);
+    }
+
+    void dropEvent(QDropEvent *event) override
+    {
+        applyHover(false);
+        const QString path = firstExcelPath(event->mimeData());
+        if (path.isEmpty()) return;
+        if (onFileDropped) onFileDropped(path);
+        event->acceptProposedAction();
+    }
+
+private:
+    static QString firstExcelPath(const QMimeData *mime)
+    {
+        if (!mime || !mime->hasUrls()) return QString();
+        for (const QUrl &u : mime->urls()) {
+            const QString p = u.toLocalFile();
+            const QString suffix = QFileInfo(p).suffix().toLower();
+            if ((suffix == QLatin1String("xls") || suffix == QLatin1String("xlsx"))
+                && QFileInfo::exists(p))
+                return p;
+        }
+        return QString();
+    }
+
+    void applyHover(bool on)
+    {
+        const QString border = on ? QStringLiteral("#43CF7C") : QStringLiteral("#4A5468");
+        const QString color = on ? QStringLiteral("#43CF7C")
+                                 : QStringLiteral("rgba(255,255,255,0.5)");
+        const QString hint = QStringLiteral(
+            "QLabel#excelDropHint{border:1px dashed %1;border-radius:6px;"
+            "color:%2;background:rgba(0,0,0,0.15);padding:3px 16px;}")
+            .arg(border, color);
+        const QString area = on
+            ? QStringLiteral("#excelDropArea{border:1px dashed #43CF7C;border-radius:6px;"
+                             "background:rgba(67,207,124,0.06);}")
+            : QStringLiteral("#excelDropArea{border:1px solid transparent;border-radius:6px;}");
+        setStyleSheet(area + hint);
+    }
+};
+
 } // namespace
 
 CutTaskPage::CutTaskPage(QWidget *parent) : QWidget(parent)
@@ -468,11 +607,15 @@ CutTaskPage::CutTaskPage(QWidget *parent) : QWidget(parent)
     root->setSpacing(10);
 
     m_tabs = new QTabWidget(this);
+    m_tabs->setObjectName(QStringLiteral("techInnerTabs"));
     m_tabs->addTab(buildImportTab(), QStringLiteral("下线表导入"));
+    m_tabs->addTab(buildHarnessViewTab(), QStringLiteral("已导入线束"));
+    m_tabs->addTab(buildPlanTab(), QStringLiteral("生产计划"));
     m_tabs->addTab(buildTaskTab(), QStringLiteral("任务与派工"));
     m_tabs->addTab(buildRuleTab(), QStringLiteral("派单规则"));
-    m_tabs->addTab(buildHarnessViewTab(), QStringLiteral("已导入线束"));
     m_tabs->addTab(buildHistoryPlanTab(), QStringLiteral("历史计划"));
+    m_tabs->addTab(buildWorkloadTab(), QStringLiteral("任务查询"));
+    m_tabs->addTab(buildCrimpTab(), QStringLiteral("线束压接"));
     root->addWidget(m_tabs, 1);
     // 两个新页数据量大，切到对应页时才查询，避免进下线任务页多发 HTTP 造成卡顿
     connect(m_tabs, &QTabWidget::currentChanged, this, &CutTaskPage::onTabChanged);
@@ -489,33 +632,42 @@ bool CutTaskPage::eventFilter(QObject *obj, QEvent *event)
 
 QWidget *CutTaskPage::buildImportTab()
 {
-    QWidget *page = new QWidget(this);
+    ExcelDropArea *page = new ExcelDropArea(this);
+    page->onFileDropped = [this](const QString &path) { loadExcelFile(path); };
     QVBoxLayout *lay = new QVBoxLayout(page);
     lay->setContentsMargins(10, 12, 10, 10);
     lay->setSpacing(10);
 
     QGridLayout *grid = new QGridLayout();
+    grid->setColumnStretch(1, 1);
     grid->addWidget(new QLabel(QStringLiteral("下线表文件："), page), 0, 0);
     m_edtExcelPath = new QLineEdit(page);
     m_edtExcelPath->setReadOnly(true);
+    m_edtExcelPath->setAcceptDrops(false);
     m_edtExcelPath->setPlaceholderText(QStringLiteral("选择导出的下线表 .xls / .xlsx"));
     grid->addWidget(m_edtExcelPath, 0, 1);
+    QLabel *dropHint = new QLabel(QStringLiteral("支持表格拖入"), page);
+    dropHint->setObjectName(QStringLiteral("excelDropHint"));
+    dropHint->setAlignment(Qt::AlignCenter);
+    dropHint->setFixedSize(160, 30);
+    grid->addWidget(dropHint, 0, 2);
     m_btnPick = new QPushButton(QStringLiteral("选择文件"), page);
     m_btnPick->setObjectName(QStringLiteral("btnEntry"));
-    grid->addWidget(m_btnPick, 0, 2);
+    grid->addWidget(m_btnPick, 0, 3);
     m_btnImport = new QPushButton(QStringLiteral("导入"), page);
     m_btnImport->setObjectName(QStringLiteral("btnEntry"));
     m_btnImport->setEnabled(false);   // 未成功解析文件前不可点，避免客户端空数据导入崩溃
-    grid->addWidget(m_btnImport, 0, 3);
+    grid->addWidget(m_btnImport, 0, 4);
     lay->addLayout(grid);
 
     m_lblImportInfo = new QLabel(QStringLiteral(""), page);
     m_lblImportInfo->setWordWrap(true);
     lay->addWidget(m_lblImportInfo);
 
-    // ---- Excel 解析预览：紧跟导入区，固定高度，不再挤占下方两个管理模块 ----
+    // ---- Excel 解析预览：占满导入区下方的剩余空间 ----
     m_previewTable = new QTableWidget(page);
     m_previewTable->setObjectName(QStringLiteral("productTable"));
+    m_previewTable->setAcceptDrops(false);
     m_previewTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_previewTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_previewTable->verticalHeader()->hide();
@@ -523,115 +675,17 @@ QWidget *CutTaskPage::buildImportTab()
     m_previewTable->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_previewTable->verticalHeader()->setDefaultSectionSize(76);
     m_previewTable->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
-    m_previewTable->setMinimumHeight(160);
-    m_previewTable->setMaximumHeight(200);
-    lay->addWidget(m_previewTable, 0);
+    m_previewTable->setMinimumHeight(260);
+    lay->addWidget(m_previewTable, 1);
 
-    // ---- 已导入线束 / 生产计划：上下平分剩余空间，均可拖动调整 ----
-    QSplitter *splitter = new QSplitter(Qt::Vertical, page);
-    splitter->setChildrenCollapsible(false);
-
-    QWidget *batchPane = new QWidget(splitter);
-    QVBoxLayout *batchLay = new QVBoxLayout(batchPane);
-    batchLay->setContentsMargins(0, 0, 0, 0);
-    batchLay->setSpacing(8);
-
-    QHBoxLayout *batchBar = new QHBoxLayout();
-    batchBar->setSpacing(8);
-    batchBar->addWidget(new QLabel(QStringLiteral("已导入线束："), batchPane));
-    m_lblBatchInfo = new QLabel(QStringLiteral("共 0 套线束"), batchPane);
-    batchBar->addWidget(m_lblBatchInfo);
-    batchBar->addStretch(1);
-    // 搜索框（图纸查询风格）
-    m_edtBatchSearch = new QLineEdit(batchPane);
-    m_edtBatchSearch->setPlaceholderText(QStringLiteral("型号 / 批次号 / 来源文件…"));
-    m_edtBatchSearch->setFixedWidth(220);
-    batchBar->addWidget(m_edtBatchSearch);
-    QPushButton *btnBatchSearch = new QPushButton(QStringLiteral("搜 索"), batchPane);
-    btnBatchSearch->setObjectName(QStringLiteral("btnSearch"));
-    btnBatchSearch->setCursor(Qt::PointingHandCursor);
-    batchBar->addWidget(btnBatchSearch);
-    m_btnCreatePlan = new QPushButton(QStringLiteral("创建计划"), batchPane);
-    m_btnCreatePlan->setObjectName(QStringLiteral("btnEntry"));
-    m_btnCreatePlan->setCursor(Qt::PointingHandCursor);
-    m_btnCreatePlan->setToolTip(QStringLiteral("选中一个已导入线束，按型号+日期创建生产计划"));
-    batchBar->addWidget(m_btnCreatePlan);
-    m_btnBatchRefresh = new QPushButton(QStringLiteral("刷新列表"), batchPane);
-    m_btnBatchRefresh->setObjectName(QStringLiteral("btnEntry"));
-    batchBar->addWidget(m_btnBatchRefresh);
-    m_btnBatchDelete = new QPushButton(QStringLiteral("删除线束"), batchPane);
-    m_btnBatchDelete->setObjectName(QStringLiteral("btnDanger"));
-    m_btnBatchDelete->setCursor(Qt::PointingHandCursor);
-    m_btnBatchDelete->setToolTip(QStringLiteral("删除该线束及其全部明细、已生成的派工任务"));
-    batchBar->addWidget(m_btnBatchDelete);
-    batchLay->addLayout(batchBar);
-
-    m_batchTable = new QTableWidget(batchPane);
-    m_batchTable->setObjectName(QStringLiteral("productTable"));
-    m_batchTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_batchTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_batchTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_batchTable->verticalHeader()->hide();
-    batchLay->addWidget(m_batchTable, 1);
-    splitter->addWidget(batchPane);
-
-    QWidget *planPane = new QWidget(splitter);
-    QVBoxLayout *planLay = new QVBoxLayout(planPane);
-    planLay->setContentsMargins(0, 0, 0, 0);
-    planLay->setSpacing(8);
-
-    QHBoxLayout *planBar = new QHBoxLayout();
-    planBar->setSpacing(8);
-    planBar->addWidget(new QLabel(QStringLiteral("生产计划："), planPane));
-    m_lblPlanInfo = new QLabel(QStringLiteral("共 0 个计划"), planPane);
-    planBar->addWidget(m_lblPlanInfo);
-    planBar->addStretch(1);
-    m_edtPlanSearch = new QLineEdit(planPane);
-    m_edtPlanSearch->setPlaceholderText(QStringLiteral("型号 / 计划日期…"));
-    m_edtPlanSearch->setFixedWidth(220);
-    planBar->addWidget(m_edtPlanSearch);
-    QPushButton *btnPlanSearch = new QPushButton(QStringLiteral("搜 索"), planPane);
-    btnPlanSearch->setObjectName(QStringLiteral("btnSearch"));
-    btnPlanSearch->setCursor(Qt::PointingHandCursor);
-    planBar->addWidget(btnPlanSearch);
-    m_btnPlanToggle = new QPushButton(QStringLiteral("设为派工中 / 取消"), planPane);
-    m_btnPlanToggle->setObjectName(QStringLiteral("btnEntry"));
-    planBar->addWidget(m_btnPlanToggle);
-    m_btnPlanDelete = new QPushButton(QStringLiteral("删除计划"), planPane);
-    m_btnPlanDelete->setObjectName(QStringLiteral("btnDanger"));
-    planBar->addWidget(m_btnPlanDelete);
-    planLay->addLayout(planBar);
-
-    m_planTable = new QTableWidget(planPane);
-    m_planTable->setObjectName(QStringLiteral("productTable"));
-    m_planTable->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
-    m_planTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_planTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_planTable->verticalHeader()->hide();
-    m_planTable->setToolTip(QStringLiteral("双击「每条数量」单元格可修改该计划的生产数量（根）"));
-    planLay->addWidget(m_planTable, 1);
-    splitter->addWidget(planPane);
-
-    QList<int> splitterSizes;
-    splitterSizes << 10000 << 10000;
-    splitter->setSizes(splitterSizes);
-    splitter->setStretchFactor(0, 1);
-    splitter->setStretchFactor(1, 1);
-    lay->addWidget(splitter, 1);
+    // ---- 导入完成后到「已导入线束」页创建计划 ----
+    QLabel *tip = new QLabel(QStringLiteral("导入线束后，请在已导入线束页面创建计划"), page);
+    tip->setObjectName(QStringLiteral("techConfirmHint"));
+    tip->setWordWrap(true);
+    lay->addWidget(tip, 0, Qt::AlignBottom);
 
     connect(m_btnPick, &QPushButton::clicked, this, &CutTaskPage::onPickExcel);
     connect(m_btnImport, &QPushButton::clicked, this, &CutTaskPage::onImport);
-    connect(m_btnBatchDelete, &QPushButton::clicked, this, &CutTaskPage::onDeleteBatch);
-    connect(m_btnBatchRefresh, &QPushButton::clicked, this, &CutTaskPage::refreshBatchTable);
-    connect(m_btnCreatePlan, &QPushButton::clicked, this, &CutTaskPage::onCreatePlan);
-    connect(m_edtBatchSearch, &QLineEdit::returnPressed, this, &CutTaskPage::onBatchSearch);
-    connect(btnBatchSearch, &QPushButton::clicked, this, &CutTaskPage::onBatchSearch);
-    connect(m_edtPlanSearch, &QLineEdit::returnPressed, this, &CutTaskPage::onPlanSearch);
-    connect(btnPlanSearch, &QPushButton::clicked, this, &CutTaskPage::onPlanSearch);
-    connect(m_planTable, &QTableWidget::cellClicked, this, &CutTaskPage::onPlanTableClicked);
-    connect(m_planTable, &QTableWidget::cellChanged, this, &CutTaskPage::onPlanCellChanged);
-    connect(m_btnPlanToggle, &QPushButton::clicked, this, &CutTaskPage::onPlanToggleDispatching);
-    connect(m_btnPlanDelete, &QPushButton::clicked, this, &CutTaskPage::onPlanDelete);
     return page;
 }
 
@@ -642,11 +696,26 @@ QWidget *CutTaskPage::buildTaskTab()
     lay->setContentsMargins(10, 12, 10, 10);
     lay->setSpacing(10);
 
+    // 四级 tab：任务组 A/B/C/D。智能分配 / 确认派工 / 撤回只作用于当前组。
+    m_groupTabs = new QTabWidget(page);
+    m_groupTabs->setObjectName(QStringLiteral("darkMenuTabsGreen"));
+    for (const QString &g : {QStringLiteral("A"), QStringLiteral("B"),
+                             QStringLiteral("C"), QStringLiteral("D")}) {
+        QWidget *gp = new QWidget(m_groupTabs);   // 占位页，控件共用下方一套
+        m_groupTabs->addTab(gp, QStringLiteral("任务组 %1").arg(g));
+    }
+    lay->addWidget(m_groupTabs);
+
     QHBoxLayout *bar = new QHBoxLayout();
     bar->setSpacing(8);
     bar->addWidget(new QLabel(QStringLiteral("计划："), page));
     m_cmbPlan = new QComboBox(page);
     m_cmbPlan->addItem(QStringLiteral("全部计划"), 0);
+    m_cmbPlan->setMinimumHeight(44);
+    m_cmbPlan->setStyleSheet(QStringLiteral(
+        "QComboBox{min-height:40px;}"
+        "QComboBox QAbstractItemView::item{min-height:52px;padding:4px 8px;}"));
+    if (m_cmbPlan->view()) m_cmbPlan->view()->setTextElideMode(Qt::ElideNone);
     bar->addWidget(m_cmbPlan, 2);
     bar->addWidget(new QLabel(QStringLiteral("型号："), page));
     m_cmbBatch = new QComboBox(page);
@@ -680,6 +749,12 @@ QWidget *CutTaskPage::buildTaskTab()
     m_btnCommit->setToolTip(QStringLiteral("把表格中待确认的预览任务正式派到各机台"));
     m_btnCommit->setEnabled(false);
     bar->addWidget(m_btnCommit);
+    m_btnPromoteGroup = new QPushButton(QStringLiteral("提高任务组优先级"), page);
+    m_btnPromoteGroup->setObjectName(QStringLiteral("btnEntry"));
+    m_btnPromoteGroup->setCursor(Qt::PointingHandCursor);
+    m_btnPromoteGroup->setToolTip(QStringLiteral("B→A / C→B / D→C；上一任务组仍有派工中计划时禁止"));
+    m_btnPromoteGroup->setVisible(false); // 默认 A 组，没有更高优先级
+    bar->addWidget(m_btnPromoteGroup);
     lay->addLayout(bar);
 
     m_taskTable = new QTableWidget(page);
@@ -688,28 +763,34 @@ QWidget *CutTaskPage::buildTaskTab()
     m_taskTable->setEditTriggers(QAbstractItemView::DoubleClicked
                                  | QAbstractItemView::EditKeyPressed);
     m_taskTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_taskTable->setSelectionMode(QAbstractItemView::ExtendedSelection);  // 支持 Ctrl/Shift 多选行
     m_taskTable->verticalHeader()->hide();   // 去掉白色行号列，与其它表格统一
     m_taskTable->setWordWrap(true);          // 单元格/表头文字自动换行，长内容折行显示
     m_taskTable->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff); // 彻底禁止横向滚动
     m_taskTable->verticalHeader()->setDefaultSectionSize(84);
     m_taskTable->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
-    m_taskTable->setItemDelegateForColumn(11, new MachineComboDelegate(m_taskTable));
-    m_taskTable->setItemDelegateForColumn(14, new StatusComboDelegate(m_taskTable));
+    m_taskTable->setItemDelegateForColumn(13, new MachineComboDelegate(m_taskTable));
+    m_taskTable->setItemDelegateForColumn(16, new StatusComboDelegate(m_taskTable));
+    m_taskTable->setContextMenuPolicy(Qt::CustomContextMenu);
     m_taskTable->setToolTip(QStringLiteral(
-        "双击「机台」可改派；双击已派工任务的「状态」可标记为已完成"));
+        "双击「机台」可改派；双击已派工任务的「状态」可标记为已完成；"
+        "选中多行右击「机台」列可批量改派，右击「状态」列可批量改状态"));
     lay->addWidget(m_taskTable, 1);
 
     m_lblTaskInfo = new QLabel(QStringLiteral("共 0 条任务"), page);
     m_lblTaskInfo->setWordWrap(true);
     lay->addWidget(m_lblTaskInfo);
 
+    connect(m_groupTabs, &QTabWidget::currentChanged, this, &CutTaskPage::onGroupChanged);
     connect(m_cmbPlan, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [this](int) { refreshBatches(); refreshTasks(); });
     connect(m_btnRefresh, &QPushButton::clicked, this, &CutTaskPage::onRefresh);
     connect(m_btnAutoDispatch, &QPushButton::clicked, this, &CutTaskPage::onAutoDispatch);
     connect(m_btnCommit, &QPushButton::clicked, this, &CutTaskPage::onCommitDispatch);
+    connect(m_btnPromoteGroup, &QPushButton::clicked, this, &CutTaskPage::onPromoteGroup);
     connect(m_taskTable, &QTableWidget::cellChanged, this, &CutTaskPage::onTaskCellChanged);
     connect(m_taskTable, &QTableWidget::cellChanged, this, &CutTaskPage::onTaskStatusChanged);
+    connect(m_taskTable, &QWidget::customContextMenuRequested, this, &CutTaskPage::onTaskContextMenu);
     // 筛选条件变化立即刷新表格
     connect(m_cmbBatch, &QComboBox::currentIndexChanged, this, &CutTaskPage::refreshTasks);
     connect(m_cmbMachine, &QComboBox::currentIndexChanged, this, &CutTaskPage::refreshTasks);
@@ -795,6 +876,24 @@ QWidget *CutTaskPage::buildRuleTab()
     matchLay->addWidget(m_edtRuleValue, 1);
     grid->addWidget(m_widgetRuleMatch, 1, 0, 1, 4);
 
+    // 分隔词配置（全局影响，所有规则匹配通用）：竖线分隔，长优先匹配
+    grid->addWidget(new QLabel(QStringLiteral("分隔词："), page), 2, 0);
+    m_edtCodeSeparators = new QLineEdit(page);
+    m_edtCodeSeparators->setPlaceholderText(QStringLiteral("改为|换为|改|换（竖线分隔，长优先匹配）"));
+    // 从 app_meta 读用户配置；没有则用默认
+    const QString currentSep = DatabaseManager::instance().cutCodeSeparators();
+    m_edtCodeSeparators->setText(currentSep);
+    connect(m_edtCodeSeparators, &QLineEdit::editingFinished, this, [this]() {
+        const QString v = m_edtCodeSeparators->text().trimmed();
+        QStringList ks = v.split(QLatin1Char('|'), Qt::SkipEmptyParts);
+        if (ks.isEmpty()) { ks = {QStringLiteral("改为"), QStringLiteral("换为"), QStringLiteral("改"), QStringLiteral("换")}; }
+        const QString sep = ks.join(QLatin1Char('|'));
+        DatabaseManager::instance().setCutCodeSeparators(sep);
+        NdMessageBox::information(this, QStringLiteral("分隔词配置"),
+            QStringLiteral("已保存分隔词：%1\n下次智能分配时生效。").arg(sep));
+    });
+    grid->addWidget(m_edtCodeSeparators, 2, 1, 1, 3);
+
     lay->addLayout(grid);
 
     // 规则操作按钮：新增 / 保存修改 分开，另加启用-禁用
@@ -837,7 +936,9 @@ QWidget *CutTaskPage::buildRuleTab()
         "3. 颜色：字段选「颜色」，按线色匹配（如 W、R、B），派给指定机台。<br>"
         "4. 材质：字段选「材质」，按导线材质匹配（如 FLRY-B），派给指定机台。<br>"
         "5. 屏蔽件自动归「其他」：端子 / 防水栓 / 材质含「屏蔽」一律人工/手动下线，优先于其它规则，无需建规则。<br>"
-        "6. xx改xx / xx改为xx：规则只认「改」后面的文字，如「JX10.67改DJ454A」按 DJ454A 匹配；「A改为B」按 B 匹配，前面内容忽略。<br>"
+        "6. 分隔词匹配：端子 / 防水栓含「改为 / 换为 / 改 / 换」这类连接词时，规则只认分隔词后面的编码。<br>"
+        "   如「JX10.67改DJ454A」按 DJ454A 匹配；「90115油嘴换为828904-1」按 828904-1 匹配。<br>"
+        "   分隔词可在「分隔词」输入框自定义（竖线分隔，长优先匹配），支持 改为|换为|改|换|代|替 等任意词汇。<br>"
         "<b style='color:#5CE0A0;'>智能分配规则</b><br>"
         "① 防水栓 / 端子规则锁定机台；② 线径规则限定各机台适合的材料；③ 剩余任务按线径+线色归组，在适合的机台间挑最闲的，尽量均衡。<br>"
         "④ 下线表 Excel 自带的「机台」列不参与派工；⑤ 只生成预览，可改少量任务的机台，确认后再派工。"
@@ -886,40 +987,50 @@ QWidget *CutTaskPage::buildHarnessViewTab()
     lay->setContentsMargins(10, 12, 10, 10);
     lay->setSpacing(8);
 
-    QHBoxLayout *bar = new QHBoxLayout();
-    bar->setSpacing(8);
-    bar->addWidget(new QLabel(QStringLiteral("线束型号："), page));
-    m_edtHarnessViewSearch = new QLineEdit(page);
-    m_edtHarnessViewSearch->setPlaceholderText(QStringLiteral("型号 / 批次号 / 来源文件…"));
-    m_edtHarnessViewSearch->setFixedWidth(260);
-    bar->addWidget(m_edtHarnessViewSearch);
-    QPushButton *btnSearch = new QPushButton(QStringLiteral("搜 索"), page);
-    btnSearch->setObjectName(QStringLiteral("btnSearch"));
-    btnSearch->setCursor(Qt::PointingHandCursor);
-    bar->addWidget(btnSearch);
-    QPushButton *btnRefresh = new QPushButton(QStringLiteral("刷新"), page);
-    btnRefresh->setObjectName(QStringLiteral("btnEntry"));
-    bar->addWidget(btnRefresh);
-    bar->addStretch(1);
-    lay->addLayout(bar);
-
     QSplitter *split = new QSplitter(Qt::Horizontal, page);
     split->setChildrenCollapsible(false);
 
     QWidget *leftPane = new QWidget(split);
     QVBoxLayout *leftLay = new QVBoxLayout(leftPane);
     leftLay->setContentsMargins(0, 0, 0, 0);
-    leftLay->setSpacing(6);
-    m_harnessListTable = new QTableWidget(leftPane);
-    m_harnessListTable->setObjectName(QStringLiteral("productTable"));
-    m_harnessListTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_harnessListTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_harnessListTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_harnessListTable->verticalHeader()->hide();
-    m_harnessListTable->setWordWrap(true);
-    leftLay->addWidget(m_harnessListTable, 1);
-    m_lblHarnessViewInfo = new QLabel(QStringLiteral("共 0 套线束"), leftPane);
-    leftLay->addWidget(m_lblHarnessViewInfo);
+    leftLay->setSpacing(8);
+    QHBoxLayout *batchBar = new QHBoxLayout();
+    batchBar->setSpacing(8);
+    batchBar->addWidget(new QLabel(QStringLiteral("已导入线束："), leftPane));
+    m_lblBatchInfo = new QLabel(QStringLiteral("共 0 套线束"), leftPane);
+    batchBar->addWidget(m_lblBatchInfo);
+    batchBar->addSpacing(12);
+    m_edtBatchSearch = new QLineEdit(leftPane);
+    m_edtBatchSearch->setPlaceholderText(QStringLiteral("型号 / 批次号 / 来源文件…"));
+    m_edtBatchSearch->setFixedWidth(200);
+    batchBar->addWidget(m_edtBatchSearch);
+    QPushButton *btnBatchSearch = new QPushButton(QStringLiteral("搜 索"), leftPane);
+    btnBatchSearch->setObjectName(QStringLiteral("btnSearch"));
+    btnBatchSearch->setCursor(Qt::PointingHandCursor);
+    batchBar->addWidget(btnBatchSearch);
+    m_btnCreatePlan = new QPushButton(QStringLiteral("创建计划"), leftPane);
+    m_btnCreatePlan->setObjectName(QStringLiteral("btnEntry"));
+    m_btnCreatePlan->setCursor(Qt::PointingHandCursor);
+    m_btnCreatePlan->setToolTip(QStringLiteral("选中一个已导入线束，按型号+日期创建生产计划"));
+    batchBar->addWidget(m_btnCreatePlan);
+    m_btnBatchRefresh = new QPushButton(QStringLiteral("刷新列表"), leftPane);
+    m_btnBatchRefresh->setObjectName(QStringLiteral("btnEntry"));
+    batchBar->addWidget(m_btnBatchRefresh);
+    m_btnBatchDelete = new QPushButton(QStringLiteral("删除线束"), leftPane);
+    m_btnBatchDelete->setObjectName(QStringLiteral("btnDanger"));
+    m_btnBatchDelete->setCursor(Qt::PointingHandCursor);
+    m_btnBatchDelete->setToolTip(QStringLiteral("删除该线束及其全部明细、已生成的派工任务"));
+    batchBar->addWidget(m_btnBatchDelete);
+    batchBar->addStretch(1);
+    m_batchTable = new QTableWidget(leftPane);
+    m_batchTable->setObjectName(QStringLiteral("productTable"));
+    m_batchTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_batchTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_batchTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_batchTable->verticalHeader()->hide();
+    m_batchTable->setToolTip(QStringLiteral("选中线束后右侧显示全部明细；创建计划请先选中一行"));
+    leftLay->addLayout(batchBar);
+    leftLay->addWidget(m_batchTable, 1);
     split->addWidget(leftPane);
 
     QWidget *rightPane = new QWidget(split);
@@ -938,18 +1049,76 @@ QWidget *CutTaskPage::buildHarnessViewTab()
     rightLay->addWidget(m_harnessDetailTable, 1);
     split->addWidget(rightPane);
 
-    split->setStretchFactor(0, 0);
+    split->setStretchFactor(0, 3);
     split->setStretchFactor(1, 1);
-    split->setSizes(QList<int>() << 360 << 900);
+    split->setSizes(QList<int>() << 900 << 300);
     lay->addWidget(split, 1);
+    QLabel *tip = new QLabel(QStringLiteral("创建计划后，请到「生产计划」页面设置派工单"), page);
+    tip->setObjectName(QStringLiteral("techConfirmHint"));
+    lay->addWidget(tip);
 
-    connect(btnSearch, &QPushButton::clicked, this, &CutTaskPage::onHarnessViewSearch);
-    connect(m_edtHarnessViewSearch, &QLineEdit::returnPressed, this, &CutTaskPage::onHarnessViewSearch);
-    connect(btnRefresh, &QPushButton::clicked, this, [this]() {
+    connect(btnBatchSearch, &QPushButton::clicked, this, &CutTaskPage::onBatchSearch);
+    connect(m_edtBatchSearch, &QLineEdit::returnPressed, this, &CutTaskPage::onBatchSearch);
+    connect(m_edtBatchSearch, &QLineEdit::textChanged, this, &CutTaskPage::onBatchSearch);
+    connect(m_btnBatchRefresh, &QPushButton::clicked, this, [this]() {
         refreshHarnessList();
         refreshHarnessDetail();
     });
-    connect(m_harnessListTable, &QTableWidget::cellClicked, this, &CutTaskPage::onHarnessListClicked);
+    connect(m_btnCreatePlan, &QPushButton::clicked, this, &CutTaskPage::onCreatePlan);
+    connect(m_btnBatchDelete, &QPushButton::clicked, this, &CutTaskPage::onDeleteBatch);
+    connect(m_batchTable, &QTableWidget::cellClicked, this, &CutTaskPage::onHarnessListClicked);
+    return page;
+}
+
+QWidget *CutTaskPage::buildPlanTab()
+{
+    QWidget *page = new QWidget(this);
+    QVBoxLayout *lay = new QVBoxLayout(page);
+    lay->setContentsMargins(10, 12, 10, 10);
+    lay->setSpacing(8);
+
+    QHBoxLayout *bar = new QHBoxLayout();
+    bar->setSpacing(8);
+    bar->addWidget(new QLabel(QStringLiteral("生产计划："), page));
+    m_lblPlanInfo = new QLabel(QStringLiteral("共 0 个计划"), page);
+    bar->addWidget(m_lblPlanInfo);
+    bar->addStretch(1);
+    m_edtPlanSearch = new QLineEdit(page);
+    m_edtPlanSearch->setPlaceholderText(QStringLiteral("型号 / 计划日期…"));
+    m_edtPlanSearch->setFixedWidth(220);
+    bar->addWidget(m_edtPlanSearch);
+    QPushButton *btnPlanSearch = new QPushButton(QStringLiteral("搜 索"), page);
+    btnPlanSearch->setObjectName(QStringLiteral("btnSearch"));
+    btnPlanSearch->setCursor(Qt::PointingHandCursor);
+    bar->addWidget(btnPlanSearch);
+    m_btnPlanToggle = new QPushButton(QStringLiteral("设为派工中 / 取消"), page);
+    m_btnPlanToggle->setObjectName(QStringLiteral("btnEntry"));
+    bar->addWidget(m_btnPlanToggle);
+    m_btnPlanDelete = new QPushButton(QStringLiteral("删除计划"), page);
+    m_btnPlanDelete->setObjectName(QStringLiteral("btnDanger"));
+    bar->addWidget(m_btnPlanDelete);
+    lay->addLayout(bar);
+
+    m_planTable = new QTableWidget(page);
+    m_planTable->setObjectName(QStringLiteral("productTable"));
+    m_planTable->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
+    m_planTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_planTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_planTable->verticalHeader()->hide();
+    m_planTable->setItemDelegateForColumn(5, new PlanGroupComboDelegate(m_planTable));   // 任务组列
+    m_planTable->setToolTip(QStringLiteral("双击「任务组」更换派工中计划的组；双击「每条数量」修改生产数量（根）"));
+    lay->addWidget(m_planTable, 1);
+    QLabel *tip = new QLabel(QStringLiteral("设置派工单后，请到「任务与派工」页面分配下线机子任务"), page);
+    tip->setObjectName(QStringLiteral("techConfirmHint"));
+    lay->addWidget(tip);
+
+    connect(m_edtPlanSearch, &QLineEdit::returnPressed, this, &CutTaskPage::onPlanSearch);
+    connect(m_edtPlanSearch, &QLineEdit::textChanged, this, &CutTaskPage::onPlanSearch);
+    connect(btnPlanSearch, &QPushButton::clicked, this, &CutTaskPage::onPlanSearch);
+    connect(m_planTable, &QTableWidget::cellClicked, this, &CutTaskPage::onPlanTableClicked);
+    connect(m_planTable, &QTableWidget::cellChanged, this, &CutTaskPage::onPlanCellChanged);
+    connect(m_btnPlanToggle, &QPushButton::clicked, this, &CutTaskPage::onPlanToggleDispatching);
+    connect(m_btnPlanDelete, &QPushButton::clicked, this, &CutTaskPage::onPlanDelete);
     return page;
 }
 
@@ -1012,6 +1181,10 @@ QWidget *CutTaskPage::buildHistoryPlanTab()
     m_historyDetailTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_historyDetailTable->verticalHeader()->hide();
     m_historyDetailTable->setWordWrap(true);
+    // 状态列与其他表格一致：双击弹出「待生产 / 已完成」下拉（仅派工任务行可编辑）
+    m_historyDetailTable->setItemDelegateForColumn(10, new StatusComboDelegate(m_historyDetailTable));
+    m_historyDetailTable->setToolTip(QStringLiteral(
+        "双击派工任务的「状态」可标记为已完成或回退为待生产"));
     rightLay->addWidget(m_historyDetailTable, 1);
     split->addWidget(rightPane);
 
@@ -1022,11 +1195,142 @@ QWidget *CutTaskPage::buildHistoryPlanTab()
 
     connect(btnSearch, &QPushButton::clicked, this, &CutTaskPage::onHistorySearch);
     connect(m_edtHistorySearch, &QLineEdit::returnPressed, this, &CutTaskPage::onHistorySearch);
+    connect(m_edtHistorySearch, &QLineEdit::textChanged, this, &CutTaskPage::onHistorySearch);
     connect(btnRefresh, &QPushButton::clicked, this, [this]() {
         refreshHistoryPlanList();
         refreshHistoryDetail();
     });
     connect(m_historyPlanTable, &QTableWidget::cellClicked, this, &CutTaskPage::onHistoryPlanClicked);
+    connect(m_historyDetailTable, &QTableWidget::cellChanged,
+            this, &CutTaskPage::onHistoryTaskStatusChanged);
+    return page;
+}
+
+// ==================== 任务查询：按机台/操作员统计工作量 ====================
+QWidget *CutTaskPage::buildWorkloadTab()
+{
+    QWidget *page = new QWidget(this);
+    QVBoxLayout *lay = new QVBoxLayout(page);
+    lay->setContentsMargins(10, 12, 10, 10);
+    lay->setSpacing(8);
+
+    QHBoxLayout *bar = new QHBoxLayout();
+    bar->setSpacing(8);
+    bar->addWidget(new QLabel(QStringLiteral("完成日期："), page));
+    const QDate today = QDate::currentDate();
+    m_workloadStart = new QDateEdit(QDate(today.year(), today.month(), 1), page);
+    m_workloadStart->setCalendarPopup(true);
+    m_workloadStart->setDisplayFormat(QStringLiteral("yyyy-MM-dd"));
+    m_workloadStart->setFixedWidth(120);
+    bar->addWidget(m_workloadStart);
+    bar->addWidget(new QLabel(QStringLiteral("至"), page));
+    m_workloadEnd = new QDateEdit(today, page);
+    m_workloadEnd->setCalendarPopup(true);
+    m_workloadEnd->setDisplayFormat(QStringLiteral("yyyy-MM-dd"));
+    m_workloadEnd->setFixedWidth(120);
+    bar->addWidget(m_workloadEnd);
+    bar->addSpacing(12);
+    m_rbWorkloadMachine = new QRadioButton(QStringLiteral("按机台"), page);
+    m_rbWorkloadMachine->setChecked(true);
+    m_rbWorkloadOperator = new QRadioButton(QStringLiteral("按操作员"), page);
+    QButtonGroup *modeGroup = new QButtonGroup(page);
+    modeGroup->addButton(m_rbWorkloadMachine);
+    modeGroup->addButton(m_rbWorkloadOperator);
+    bar->addWidget(m_rbWorkloadMachine);
+    bar->addWidget(m_rbWorkloadOperator);
+    bar->addSpacing(12);
+    QPushButton *btnSearch = new QPushButton(QStringLiteral("查 询"), page);
+    btnSearch->setObjectName(QStringLiteral("btnSearch"));
+    btnSearch->setCursor(Qt::PointingHandCursor);
+    bar->addWidget(btnSearch);
+    QPushButton *btnRefresh = new QPushButton(QStringLiteral("刷新"), page);
+    btnRefresh->setObjectName(QStringLiteral("btnEntry"));
+    bar->addWidget(btnRefresh);
+    bar->addStretch(1);
+    lay->addLayout(bar);
+
+    QLabel *tip = new QLabel(QStringLiteral(
+        "统计口径：已完成任务的完成日期落在所选范围内；线材种类按「截面+线色」去重，"
+        "回路数按任务条数，下线总长按线长(mm)×完成数量累计后换算为米。"), page);
+    tip->setWordWrap(true);
+    lay->addWidget(tip);
+
+    m_workloadTable = new QTableWidget(page);
+    m_workloadTable->setObjectName(QStringLiteral("productTable"));
+    m_workloadTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_workloadTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_workloadTable->verticalHeader()->hide();
+    m_workloadTable->setWordWrap(true);
+    setCenteredHeaders(m_workloadTable, { QStringLiteral("机台 / 操作员"),
+        QStringLiteral("线材种类"), QStringLiteral("回路总数"), QStringLiteral("下线总长(m)") });
+    lay->addWidget(m_workloadTable, 1);
+
+    m_lblWorkloadInfo = new QLabel(QStringLiteral("共 0 条统计"), page);
+    lay->addWidget(m_lblWorkloadInfo);
+
+    connect(btnSearch, &QPushButton::clicked, this, &CutTaskPage::onWorkloadSearch);
+    connect(btnRefresh, &QPushButton::clicked, this, &CutTaskPage::onWorkloadSearch);
+    return page;
+}
+
+// ==================== 线束压接：压接图上传与管理 ====================
+QWidget *CutTaskPage::buildCrimpTab()
+{
+    QWidget *page = new QWidget(this);
+    QVBoxLayout *lay = new QVBoxLayout(page);
+    lay->setContentsMargins(10, 12, 10, 10);
+    lay->setSpacing(8);
+
+    QHBoxLayout *bar = new QHBoxLayout();
+    bar->setSpacing(8);
+    bar->addWidget(new QLabel(QStringLiteral("线束型号："), page));
+    m_cmbCrimpModel = new QComboBox(page);
+    m_cmbCrimpModel->setEditable(true);
+    m_cmbCrimpModel->setFixedWidth(300);
+    m_cmbCrimpModel->addItem(QStringLiteral("全部型号"));
+    bar->addWidget(m_cmbCrimpModel);
+    QPushButton *btnPick = new QPushButton(QStringLiteral("选择 PDF"), page);
+    btnPick->setObjectName(QStringLiteral("btnEntry"));
+    bar->addWidget(btnPick);
+    m_lblCrimpFile = new QLabel(QStringLiteral("未选择文件"), page);
+    bar->addWidget(m_lblCrimpFile);
+    bar->addSpacing(12);
+    m_btnCrimpUpload = new QPushButton(QStringLiteral("上传压接图"), page);
+    m_btnCrimpUpload->setObjectName(QStringLiteral("btnSearch"));
+    m_btnCrimpUpload->setCursor(Qt::PointingHandCursor);
+    bar->addWidget(m_btnCrimpUpload);
+    m_btnCrimpDelete = new QPushButton(QStringLiteral("删除选中"), page);
+    m_btnCrimpDelete->setObjectName(QStringLiteral("btnEntry"));
+    bar->addWidget(m_btnCrimpDelete);
+    QPushButton *btnRefresh = new QPushButton(QStringLiteral("刷新"), page);
+    btnRefresh->setObjectName(QStringLiteral("btnEntry"));
+    bar->addWidget(btnRefresh);
+    bar->addStretch(1);
+    lay->addLayout(bar);
+
+    QLabel *tip = new QLabel(QStringLiteral(
+        "压接图按线束型号绑定；网页端按型号 + 回路前缀查看分支完成进度，并在线查看 PDF。"), page);
+    tip->setWordWrap(true);
+    lay->addWidget(tip);
+
+    m_crimpTable = new QTableWidget(page);
+    m_crimpTable->setObjectName(QStringLiteral("productTable"));
+    m_crimpTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_crimpTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_crimpTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_crimpTable->verticalHeader()->hide();
+    m_crimpTable->setWordWrap(true);
+    setCenteredHeaders(m_crimpTable, { QStringLiteral("线束型号"), QStringLiteral("文件名"),
+        QStringLiteral("上传时间"), QStringLiteral("操作") });
+    lay->addWidget(m_crimpTable, 1);
+
+    m_lblCrimpInfo = new QLabel(QStringLiteral("共 0 个压接图"), page);
+    lay->addWidget(m_lblCrimpInfo);
+
+    connect(btnPick, &QPushButton::clicked, this, &CutTaskPage::onCrimpPickPdf);
+    connect(btnRefresh, &QPushButton::clicked, this, &CutTaskPage::refreshCrimpList);
+    connect(m_btnCrimpUpload, &QPushButton::clicked, this, &CutTaskPage::onCrimpUpload);
+    connect(m_btnCrimpDelete, &QPushButton::clicked, this, &CutTaskPage::onCrimpDelete);
     return page;
 }
 
@@ -1096,10 +1400,41 @@ void CutTaskPage::setLoggedIn(const QString &user)
     // 导入按钮同时要求「已登录」和「已成功解析文件」，防止客户端空数据导入崩溃
     m_btnImport->setEnabled(editable && !m_parsedItems.isEmpty());
     m_btnAutoDispatch->setEnabled(editable);
-    m_btnCommit->setEnabled(editable && !m_previewTasks.isEmpty());
     m_btnBatchDelete->setEnabled(editable);
+    if (m_btnCreatePlan) m_btnCreatePlan->setEnabled(editable);
+    if (m_btnPlanToggle) m_btnPlanToggle->setEnabled(editable);
+    if (m_btnPromoteGroup) m_btnPromoteGroup->setEnabled(editable);
+    if (m_btnCrimpUpload) m_btnCrimpUpload->setEnabled(editable);
+    if (m_btnCrimpDelete) m_btnCrimpDelete->setEnabled(editable);
     m_ruleEditable = editable;
+    updatePlanDeleteButton();
     updateRuleButtons();
+    // 按钮状态（确认派工/撤回派工/灰色）统一由 refreshTasks 根据 m_ruleEditable 刷新
+    refreshTasks();
+}
+
+// 检测解析结果中相对 1..最大序号 的缺号。缺号可能来自原表跳号，也可能是原表行数被解析规则过滤。
+QString CutTaskPage::seqGapText(const QList<CutItem> &items)
+{
+    QSet<int> seen;
+    int maxSeq = 0;
+    for (const CutItem &it : items) {
+        if (it.seq <= 0) continue;
+        maxSeq = qMax(maxSeq, it.seq);
+        seen.insert(it.seq);
+    }
+    if (maxSeq <= 0 || seen.size() >= maxSeq) return QString();
+
+    const int missing = maxSeq - seen.size();
+    QStringList gaps;
+    const int scanTo = qMin(maxSeq, 100000);
+    for (int s = 1; s <= scanTo && gaps.size() < 40; ++s) {
+        if (!seen.contains(s)) gaps << QString::number(s);
+    }
+    QString text = QStringLiteral("原表序号 1~%1 共 %2 处缺号：%3")
+        .arg(maxSeq).arg(missing).arg(gaps.join(QStringLiteral("、")));
+    if (gaps.size() < missing) text += QStringLiteral("……");
+    return text;
 }
 
 void CutTaskPage::onPickExcel()
@@ -1109,6 +1444,11 @@ void CutTaskPage::onPickExcel()
         QStringLiteral("Excel 文件 (*.xls);;所有文件 (*.*)"));
     if (path.isEmpty())
         return;
+    loadExcelFile(path);
+}
+
+void CutTaskPage::loadExcelFile(const QString &path)
+{
     m_excelPath = path;
     m_edtExcelPath->setText(path);
 
@@ -1120,6 +1460,7 @@ void CutTaskPage::onPickExcel()
         m_lblImportInfo->setText(QStringLiteral("解析失败：%1").arg(err));
         m_previewTable->setRowCount(0);
         m_parsedItems.clear();
+        m_parsedSeqGapText.clear();
         m_btnImport->setEnabled(false);
         return;
     }
@@ -1127,6 +1468,7 @@ void CutTaskPage::onPickExcel()
     m_parsedItems = items;
     m_parsedModel = model;
     m_parsedBatchNo = batchNo;
+    m_parsedSeqGapText = seqGapText(items);
     // 关键列空值检查：序号/回路/材质/截面/颜色/长度/左剥皮/右剥皮
     {
         struct Col { const char *name; bool empty; };
@@ -1162,15 +1504,23 @@ void CutTaskPage::onPickExcel()
     QString info = QStringLiteral("线束型号：%1　批次号：%2　共解析 %3 条明细，确认无误后点「导入」。")
                        .arg(model).arg(batchNo).arg(items.size());
     if (!warnings.isEmpty())
-        info += QStringLiteral("　⚠ 原表有 %1 处数据异常，已按提示替代，序号未错位。")
+        info += QStringLiteral("　⚠ 原表有 %1 类异常，已按提示处理，序号未错位。")
                     .arg(warnings.size());
+    if (!m_parsedSeqGapText.isEmpty())
+        info += QStringLiteral("　⚠ %1，请核对原表是否本来就跳号。")
+                    .arg(m_parsedSeqGapText);
     m_lblImportInfo->setText(info);
     showPreview(items);
     if (!warnings.isEmpty()) {
         NdMessageBox::warning(this, QStringLiteral("原表数据异常"),
-            QStringLiteral("检测到原表有数据被改动，为避免后面的行整体错位，导入时按以下方式替代：\n\n%1\n\n"
+            QStringLiteral("检测到原表有以下异常情况，已按提示处理：\n\n%1\n\n"
                            "这些行已保留并参与导入，请在预览表格里核对。")
                 .arg(warnings.join(QLatin1Char('\n'))));
+    }
+    if (!m_parsedSeqGapText.isEmpty()) {
+        NdMessageBox::warning(this, QStringLiteral("原表序号缺号"),
+            QStringLiteral("%1。\n\n这些序号当前文件中没有对应明细，导入后「明细数」会小于最大序号。请先在原表核对这些序号是否确实不需要；如果确实跳号，可继续导入。")
+                .arg(m_parsedSeqGapText));
     }
 }
 
@@ -1264,8 +1614,8 @@ bool CutTaskPage::parseExcel(const QString &path, QString *modelName, QString *b
     // 实际生产 Excel 有合并单元格，XlsReader 读出来列会错位：
     //   C0 是标签模板残留垃圾列；真正的回路编号在 C1，材质 C2，截面 C3，
     //   颜色 C4，长度 C5，左/右剥皮 C6/C7，左/右端子 C8/C9，压前作业 C10/C11。
-    // 用「长度列(C5)是数字 且 左端子列(C8)非空 且 回路列(C1)非空」识别数据行，
-    // 跳过标题/参数/表头/「列N」说明行。
+    // 用「回路列(C1)非空 且 长度/截面至少有一个是数字」识别数据行，
+    // 跳过标题/参数/表头/「列N」说明行。左端子允许为空（原表确实存在空端子行），不能据此丢行。
     auto cell = [&rows](int r, int c) -> QString {
         if (r < 0 || r >= rows.size() || c < 0 || c >= rows.at(r).size()) return QString();
         return rows.at(r).at(c).trimmed();
@@ -1295,39 +1645,83 @@ bool CutTaskPage::parseExcel(const QString &path, QString *modelName, QString *b
     }
 
     int autoSeq = 0;
-    for (int r = 0; r < rows.size(); ++r) {
-        const QString circuit = cell(r, C_CIRCUIT);
-        const QString terminalLeft = cell(r, C_TL);
-        if (circuit.isEmpty() || terminalLeft.isEmpty()) continue;
+    QStringList anomalyTypes;
+    QHash<QString, int> anomalyCounts;
+    QHash<QString, QStringList> anomalySamples;
+    auto addAnomaly = [&](const QString &type, const QString &detail) {
+        if (!anomalyCounts.contains(type)) anomalyTypes << type;
+        ++anomalyCounts[type];
+        if (anomalySamples[type].size() < 10)
+            anomalySamples[type].append(detail);
+    };
+    auto isSeqHeaderText = [](const QString &v) {
+        const QString t = v.trimmed();
+        if (t.isEmpty() || t == QStringLiteral("序号")) return true;
+        if (t.startsWith(QStringLiteral("列")) && t.size() > 1 && t.size() <= 4) {
+            bool ok = false;
+            t.mid(1).toInt(&ok);
+            if (ok) return true;
+        }
+        return false;
+    };
 
+    for (int r = 0; r < rows.size(); ++r) {
+        const QString seqText = cell(r, seqCol);
+        const bool seqPresent = !isSeqHeaderText(seqText);
         bool seqOk = false;
-        const int excelSeq = cell(r, seqCol).toInt(&seqOk);
+        const int excelSeq = seqText.toInt(&seqOk);
         const bool hasSeq = seqOk && excelSeq > 0;
 
+        const QString circuit = cell(r, C_CIRCUIT);
         const QString len = cell(r, C_LEN);
         bool lenOk = false;
         len.toDouble(&lenOk);
+        const QString sec = cell(r, C_SEC);
         bool secOk = false;
-        cell(r, C_SEC).toDouble(&secOk);
+        sec.toDouble(&secOk);
 
-        // 数据行判定：回路 + 左端子非空，且长度或截面积至少有一个是数字。
-        // 表尾「不下料 / 卡给压接」的汇总行这些列全空，仍会被跳过。
-        if (!lenOk && !secOk) continue;
+        // 序号列只要有数据即视为有效行；只有序号为空时才回退到旧规则保留。
+        const bool fallbackRow = !seqPresent && !circuit.isEmpty() && (lenOk || secOk);
+        if (!seqPresent && !fallbackRow) continue;
 
-        // 原表被手工改过（长度写成「取消」或留空）时不能直接丢掉这一行：
-        // 少一行会让后面的「原表序号 → 明细」整体错位。保留该行，长度用 0 占位并给出提示。
         const bool firstDataRow = (autoSeq == 0);
         CutItem it;
         ++autoSeq;
         it.seq = hasSeq ? excelSeq : autoSeq;
-        if (!lenOk && warnings) {
-            const QString where = hasSeq
-                ? QStringLiteral("原表序号 %1").arg(excelSeq)
-                : QStringLiteral("原表第 %1 行").arg(r + 1);
-            warnings->append(QStringLiteral("%1（回路 %2）：长度「%3」不是数字，已用 0 替代")
-                                 .arg(where, circuit,
-                                      len.isEmpty() ? QStringLiteral("空") : len));
-        }
+
+        const QString where = hasSeq
+            ? QStringLiteral("原表序号 %1").arg(excelSeq)
+            : QStringLiteral("原表第 %1 行（自动序号 %2）").arg(r + 1).arg(autoSeq);
+
+        if (seqPresent && !hasSeq)
+            addAnomaly(QStringLiteral("序号异常"),
+                       QStringLiteral("%1：序号「%2」不是正整数，已用自动序号 %3")
+                           .arg(where, seqText).arg(autoSeq));
+        if (!seqPresent)
+            addAnomaly(QStringLiteral("序号为空"),
+                       QStringLiteral("%1：序号列为空，已用自动序号 %2").arg(where).arg(autoSeq));
+        if (circuit.isEmpty())
+            addAnomaly(QStringLiteral("回路编号为空"), where);
+        if (!lenOk)
+            addAnomaly(QStringLiteral("长度异常"),
+                       QStringLiteral("%1：长度「%2」不是数字，已用 0 替代")
+                           .arg(where, len.isEmpty() ? QStringLiteral("空") : len));
+        if (!secOk)
+            addAnomaly(QStringLiteral("截面异常"),
+                       QStringLiteral("%1：截面「%2」不是数字，已用 0 替代")
+                           .arg(where, sec.isEmpty() ? QStringLiteral("空") : sec));
+
+        const QString color = cell(r, C_COLOR);
+        const QString stripLeft = cell(r, C_SL);
+        const QString stripRight = cell(r, C_SR);
+        const QString terminalLeft = cell(r, C_TL);
+        const QString terminalRight = cell(r, C_TR);
+        if (color.isEmpty()) addAnomaly(QStringLiteral("颜色为空"), where);
+        if (stripLeft.isEmpty()) addAnomaly(QStringLiteral("左剥皮为空"), where);
+        if (stripRight.isEmpty()) addAnomaly(QStringLiteral("右剥皮为空"), where);
+        if (terminalLeft.isEmpty()) addAnomaly(QStringLiteral("左端子为空"), where);
+        if (terminalRight.isEmpty()) addAnomaly(QStringLiteral("右端子为空"), where);
+
         it.circuit = circuit;
         QString mat = cell(r, C_MAT);
         // 合并单元格导致个别行材质列读到表头残留（如「右剥皮」），这些值不是材质，置空待补
@@ -1341,21 +1735,31 @@ bool CutTaskPage::parseExcel(const QString &path, QString *modelName, QString *b
                 break;
             }
         }
+        if (mat.isEmpty()) addAnomaly(QStringLiteral("材质为空"), where);
         it.material = mat;
-        it.section = cell(r, C_SEC);
-        it.color = cell(r, C_COLOR);
+        it.section = secOk ? sec : QStringLiteral("0");
+        it.color = color;
         it.wireLength = lenOk ? len : QStringLiteral("0");
-        it.stripLeft = cell(r, C_SL);
-        it.stripRight = cell(r, C_SR);
-        it.terminalLeft = cell(r, C_TL);
-        it.terminalRight = cell(r, C_TR);
+        it.stripLeft = stripLeft;
+        it.stripRight = stripRight;
+        it.terminalLeft = terminalLeft;
+        it.terminalRight = terminalRight;
         it.workLeft = cell(r, C_WL);
         it.workRight = cell(r, C_WR);
         // 原表末尾的「机台」列不再导入：机台一律由派单规则 + 线径能力 + 均衡决定
         items->append(it);
     }
+    if (warnings) {
+        for (const QString &type : anomalyTypes) {
+            const int count = anomalyCounts.value(type);
+            QStringList samples = anomalySamples.value(type);
+            if (count > samples.size()) samples << QStringLiteral("……");
+            warnings->append(QStringLiteral("%1：%2 处（%3）")
+                                 .arg(type).arg(count).arg(samples.join(QStringLiteral("；"))));
+        }
+    }
     if (items->isEmpty()) {
-        if (err) *err = QStringLiteral("未解析到数据行（需包含回路编号、长度、左端子）");
+        if (err) *err = QStringLiteral("未解析到数据行（序号列有数据，或回路编号非空且长度/截面为数字）");
         return false;
     }
     return true;
@@ -1410,6 +1814,12 @@ void CutTaskPage::onImport()
             QStringLiteral("未解析到表格中的型号，请确认线下表标题区「型号：」有值。"));
         return;
     }
+    if (!m_parsedSeqGapText.isEmpty()
+        && !NdMessageBox::question(this, QStringLiteral("导入前确认：原表序号缺号"),
+            QStringLiteral("%1。\n\n当前文件仍有缺号，是否仍按已解析的 %2 条明细继续导入？")
+                .arg(m_parsedSeqGapText).arg(m_parsedItems.size()))) {
+        return;
+    }
 
     CutBatch batch;
     batch.name = model;
@@ -1428,9 +1838,11 @@ void CutTaskPage::onImport()
     const int batchIdx = m_cmbBatch->findData(id);
     if (batchIdx >= 0) m_cmbBatch->setCurrentIndex(batchIdx);
     refreshTasks();
-    NdMessageBox::information(this, QStringLiteral("导入完成"),
-        QStringLiteral("已建立线束「%1」，共 %2 条明细。请在「已导入线束」中选中该线束并创建计划。")
-        .arg(batch.name).arg(m_parsedItems.size()));
+    if (NdMessageBox::question(this, QStringLiteral("导入完成"),
+        QStringLiteral("已建立线束「%1」，共 %2 条明细。\n是否前往「已导入线束」页面创建计划？")
+            .arg(batch.name).arg(m_parsedItems.size()))) {
+        gotoHarnessBatch(id);
+    }
 }
 
 void CutTaskPage::onRefresh()
@@ -1440,19 +1852,71 @@ void CutTaskPage::onRefresh()
     refreshTasks();
 }
 
+void CutTaskPage::onGroupChanged(int index)
+{
+    if (index < 0 || index > 3) return;
+    m_taskGroup = QString(QChar('A' + index));
+    if (m_btnPromoteGroup) m_btnPromoteGroup->setVisible(index > 0); // A 组没有更高优先级
+    // 切换组时丢弃别组的未确认预览，避免把 A 组预览派到 B 组
+    m_previewTasks.clear();
+    m_previewBatchId = 0;
+    m_dispatchCommitted = false;
+    // 计划下拉只列本组派工中计划：refreshBatches 重建时旧计划 findData 失败会落到第 0 项
+    refreshBatches();
+    refreshTasks();
+}
+
+void CutTaskPage::onPromoteGroup()
+{
+    if (!m_groupTabs || m_groupTabs->currentIndex() <= 0) return;
+    const int index = m_groupTabs->currentIndex();
+    const QString from = QString(QChar('A' + index));
+    const QString to = QString(QChar('A' + index - 1));
+
+    if (!NdMessageBox::question(this, QStringLiteral("提高任务组优先级"),
+            QStringLiteral("将会把当前任务组 %1 移动至任务组 %2，是否确认？")
+                .arg(from, to))) {
+        return;
+    }
+
+    QString err;
+    if (!DatabaseManager::instance().cutPromoteTaskGroup(from, to, &err)) {
+        NdMessageBox::information(this, QStringLiteral("提高任务组优先级失败"),
+            err.isEmpty() ? QStringLiteral("提高任务组优先级失败。") : err);
+        return;
+    }
+
+    NdMessageBox::information(this, QStringLiteral("提高任务组优先级"),
+        QStringLiteral("已将任务组 %1 移动至任务组 %2。").arg(from, to));
+    refreshPlanTable();
+    refreshBatches();
+    m_groupTabs->setCurrentIndex(index - 1); // 切到目标组查看已前移的任务
+    refreshTasks();
+}
+
 // 智能分配：只生成建议（预览），不写任务表；确认后才正式派工
 // 多计划模式：合并所有「派工中」计划的明细，跨计划负载均衡
 void CutTaskPage::onAutoDispatch()
 {
+    if (m_dispatchCommitted) {
+        NdMessageBox::information(this, QStringLiteral("智能分配"),
+            QStringLiteral("任务组 %1 里有「待生产」任务。\n"
+                           "请先点右侧的「撤回派工」把它们退回未分配状态，\n"
+                           "然后再点智能分配重新派工。\n"
+                           "进行中/已完成的任务不受影响，其它任务组也不受影响。")
+            .arg(m_taskGroup));
+        return;
+    }
     if (!m_previewTasks.isEmpty()
         && !NdMessageBox::question(this, QStringLiteral("智能分配"),
                QStringLiteral("已有未确认的预览分配，重新生成会丢弃上次调整。继续吗？"))) {
         return;
     }
-    // 先让用户勾选本次参与分配的机台和规则字段（筛选框只是查看条件，不参与分配）
+    // 先让用户勾选本次参与分配的机台、规则字段和分配模式（筛选框只是查看条件，不参与分配）
     QList<int> allowed;
     QStringList enabledFields;
-    if (!chooseDispatchMachines(this, &allowed, &enabledFields)) return;
+    bool groupByMaterial = true;
+    if (!chooseDispatchMachines(this, &allowed, &enabledFields, &groupByMaterial)) return;
     if (allowed.isEmpty()) {
         NdMessageBox::information(this, QStringLiteral("智能分配"),
             QStringLiteral("请至少勾选一台机台参与智能分配。"));
@@ -1462,19 +1926,20 @@ void CutTaskPage::onAutoDispatch()
     int fixed = 0, balanced = 0;
     QString err;
     if (!DatabaseManager::instance().cutPlanDispatchPreview(&preview, &fixed, &balanced, &err,
-                                                           allowed, enabledFields)) {
+                                                           allowed, enabledFields, groupByMaterial,
+                                                           m_taskGroup)) {
         NdMessageBox::information(this, QStringLiteral("智能分配失败"),
             err.isEmpty() ? QStringLiteral("智能分配失败。") : err);
         return;
     }
     if (preview.isEmpty()) {
         NdMessageBox::information(this, QStringLiteral("智能分配"),
-            QStringLiteral("派工中的计划没有需要分配的明细（可能已全部派工）。"));
+            QStringLiteral("任务组 %1 的计划没有需要分配的明细（可能已全部派工）。")
+            .arg(m_taskGroup));
         return;
     }
     m_previewTasks = preview;
     m_previewBatchId = 0;   // 多计划模式不用单批次 ID
-    m_btnCommit->setEnabled(true);
     refreshTasks();
     int unassigned = 0;
     for (const CutTask &t : preview) if (t.machineId <= 0) ++unassigned;
@@ -1498,9 +1963,45 @@ void CutTaskPage::onAutoDispatch()
     NdMessageBox::information(this, QStringLiteral("智能分配预览"), msg);
 }
 
-// 确认派工：把预览中（可能已调整机台）的建议一次性写成正式任务
+// 确认派工 / 撤回派工：同一个按钮根据 m_dispatchCommitted 显示不同文案与颜色
 void CutTaskPage::onCommitDispatch()
 {
+    if (m_dispatchCommitted) {
+        // === 撤回派工 ===
+        if (!NdMessageBox::question(this, QStringLiteral("撤回派工"),
+                QStringLiteral("将撤回任务组 %1 里「待生产」任务，"
+                               "让它们回到未分配状态，之后可重新智能分配。\n"
+                               "其它任务组、进行中/已完成/已作废的任务不会受影响。\n确定？")
+                .arg(m_taskGroup)))
+            return;
+        QString err;
+        const QList<int> groupPlanIds = dispatchingPlanIds(m_taskGroup).values();
+        const int n = DatabaseManager::instance().cutRollbackPlanDispatch(groupPlanIds, &err);
+        if (err.isEmpty() && n == 0) {
+            NdMessageBox::information(this, QStringLiteral("撤回派工"),
+                QStringLiteral("没有待生产的任务可撤回（进行中/已完成的任务不在撤回范围内）。"));
+            m_dispatchCommitted = false;
+            refreshTasks();
+            refreshPlanTable();
+            return;
+        }
+        if (!err.isEmpty() && n == 0) {
+            NdMessageBox::information(this, QStringLiteral("撤回失败"),
+                err);
+            return;
+        }
+        m_previewTasks.clear();
+        m_previewBatchId = 0;
+        m_dispatchCommitted = false;
+        refreshPlanTable();
+        refreshTasks();
+        NdMessageBox::information(this, QStringLiteral("撤回成功"),
+            QStringLiteral("已撤回 %1 条待生产任务。现在可以点「智能分配」重新派工。").arg(n));
+        notifyDispatchChanged(this);
+        return;
+    }
+
+    // === 确认派工 ===
     if (m_previewTasks.isEmpty()) {
         NdMessageBox::information(this, QStringLiteral("确认派工"),
             QStringLiteral("请先点「智能分配」生成预览，再确认派工。"));
@@ -1515,8 +2016,9 @@ void CutTaskPage::onCommitDispatch()
         return;
     }
     if (!NdMessageBox::question(this, QStringLiteral("确认派工"),
-            QStringLiteral("确定把 %1 条待确认任务正式派到各机台吗？\n派工后将出现在对应机台的任务列表中。")
-            .arg(m_previewTasks.size()))) {
+            QStringLiteral("确定把任务组 %1 的 %2 条待确认任务正式派到各机台吗？\n"
+                           "派工后将出现在对应机台的任务列表中，其它任务组不受影响。")
+            .arg(m_taskGroup).arg(m_previewTasks.size()))) {
         return;
     }
     QList<CutAssign> assigns;
@@ -1530,11 +2032,37 @@ void CutTaskPage::onCommitDispatch()
     }
     m_previewTasks.clear();
     m_previewBatchId = 0;
-    m_btnCommit->setEnabled(false);
+    m_dispatchCommitted = true;
     refreshPlanTable();
     refreshTasks();
     NdMessageBox::information(this, QStringLiteral("派工完成"),
-        QStringLiteral("已确认派工 %1 条任务。").arg(assigns.size()));
+        QStringLiteral("已确认派工 %1 条任务。按钮已切换为「撤回派工」，需要重派时可点它撤回待生产任务。")
+        .arg(assigns.size()));
+    notifyDispatchChanged(this);
+}
+
+void CutTaskPage::gotoHarnessBatch(int batchId)
+{
+    if (batchId <= 0 || !m_tabs) return;
+    m_selectedHarnessId = batchId;
+    m_tabs->setCurrentIndex(1);
+    refreshHarnessList();
+    refreshHarnessDetail();
+}
+
+void CutTaskPage::gotoPlan(int planId)
+{
+    if (planId <= 0 || !m_tabs || !m_planTable) return;
+    m_selectedPlanId = planId;
+    m_tabs->setCurrentIndex(2);
+    refreshPlanTable();
+    for (int r = 0; r < m_planTable->rowCount(); ++r) {
+        QTableWidgetItem *it = m_planTable->item(r, 0);
+        if (it && it->data(Qt::UserRole).toInt() == planId) {
+            m_planTable->selectRow(r);
+            break;
+        }
+    }
 }
 
 void CutTaskPage::refreshBatches()
@@ -1550,11 +2078,12 @@ void CutTaskPage::refreshBatches()
     if (m_cmbPlan) {
         const int prevPlan = m_cmbPlan->currentData().toInt();
         m_cmbPlan->clear();
-        m_cmbPlan->addItem(QStringLiteral("全部派工中计划"), 0);
+        m_cmbPlan->addItem(QStringLiteral("全部 %1 组计划").arg(m_taskGroup), 0);
         const QList<CutPlan> plans = DatabaseManager::instance().cutPlans();
         for (const CutPlan &p : plans) {
             if (!p.dispatching) continue;
-            m_cmbPlan->addItem(p.label(), p.id);
+            if (p.taskGroup != m_taskGroup) continue;   // 只列当前任务组的计划
+            m_cmbPlan->addItem(p.name + QStringLiteral("\n") + p.planDate, p.id);
         }
         if (prevPlan > 0) {
             const int idx = m_cmbPlan->findData(prevPlan);
@@ -1567,7 +2096,7 @@ void CutTaskPage::refreshBatches()
     // 型号筛选只显示派工中计划里已有任务的型号；历史/已完成计划不进入列表
     QSet<int> batchIdsWithTasks;
     const int planFilterId = m_cmbPlan ? m_cmbPlan->currentData().toInt() : 0;
-    const QSet<int> dispatchingIds = dispatchingPlanIds();
+    const QSet<int> dispatchingIds = dispatchingPlanIds(m_taskGroup);
     for (const CutTask &t : DatabaseManager::instance().cutTasks(
              0, 0, QString(), nullptr, planFilterId))
         if (dispatchingIds.contains(t.planId) && t.batchId > 0)
@@ -1598,8 +2127,8 @@ void CutTaskPage::refreshTasks()
     const int machineId = m_cmbMachine->currentData().toInt();
     const QString status = m_cmbStatus->currentData().toString();
     const int planId = m_cmbPlan ? m_cmbPlan->currentData().toInt() : 0;
-    // 本页只统计/展示派工中计划的任务；历史计划的任务去「历史计划」页看。
-    const QSet<int> dispatchingIds = dispatchingPlanIds();
+    // 本页只统计/展示当前任务组、且派工中计划的任务；其它组/历史计划不混入。
+    const QSet<int> dispatchingIds = dispatchingPlanIds(m_taskGroup);
     QList<CutTask> tasks;
     for (const CutTask &t : DatabaseManager::instance().cutTasks(
              batchId, machineId, status, nullptr, planId))
@@ -1609,7 +2138,8 @@ void CutTaskPage::refreshTasks()
     const QStringList headers = { QStringLiteral("序号"), QStringLiteral("任务号"),
         QStringLiteral("型号"), QStringLiteral("批次号"), QStringLiteral("原表序号"),
         QStringLiteral("回路"), QStringLiteral("截面"), QStringLiteral("颜色"),
-        QStringLiteral("长度"), QStringLiteral("左压前"), QStringLiteral("右压前"),
+        QStringLiteral("长度"), QStringLiteral("左端子"), QStringLiteral("右端子"),
+        QStringLiteral("左压前"), QStringLiteral("右压前"),
         QStringLiteral("机台"), QStringLiteral("数量"), QStringLiteral("完成"),
         QStringLiteral("状态"), QStringLiteral("操作员") };
     m_taskTable->clear();
@@ -1631,15 +2161,19 @@ void CutTaskPage::refreshTasks()
     QHash<int, QString> machineNames;
     for (const CutMachine &m : machines) machineNames[m.id] = m.name;
 
-    // 任务号：正式任务用数据库生成的 t.taskNo（计划用日期、旧任务用导入时间）；
-    // 预览行（t.id=0）用计划日期或批次导入时间 + 预览序号临时显示。
+    // 任务号：正式任务优先用数据库生成的 t.taskNo；没有时（如待分配行）
+    // 按「计划日期-计划ID-序号」生成，不同计划不再共享序号导致重复。
     auto taskNo = [](const CutTask &t, int index) {
         if (t.id > 0 && !t.taskNo.isEmpty()) return t.taskNo;
         const QDateTime dt = QDateTime::fromString(t.batchCreatedAt, Qt::ISODate);
         QString stamp = dt.isValid() ? dt.toString(QStringLiteral("yyyyMMddHHmm"))
                                      : QStringLiteral("000000000000");
-        if (t.planId > 0 && !t.planDate.isEmpty())
-            stamp = QString(t.planDate).remove(QLatin1Char('-'));
+        if (t.planId > 0 && !t.planDate.isEmpty()) {
+            stamp = QString(t.planDate).remove(QLatin1Char('-'))
+                  + QLatin1Char('-') + QString::number(t.planId);
+        } else if (t.planId > 0) {
+            stamp = QStringLiteral("plan") + QString::number(t.planId);
+        }
         return QStringLiteral("%1-%2").arg(stamp).arg(index);
     };
     // previewIndex=0 为正式任务，>0 为预览行在 m_previewTasks 中的序号（1 起）
@@ -1660,13 +2194,13 @@ void CutTaskPage::refreshTasks()
             }
             if (previewIndex > 0) {
                 if (c == 0) cell->setData(Qt::UserRole, previewIndex);
-                if (c == 11) cell->setFlags(cell->flags() | Qt::ItemIsEditable);
-            } else if (rowData.size() > 14) {
-                const QString state = rowData.at(14);   // 状态列（15=操作员）
-                if (c == 11 && state == QStringLiteral("待生产")) {
+                if (c == 13) cell->setFlags(cell->flags() | Qt::ItemIsEditable);
+            } else if (rowData.size() > 17) {
+                const QString state = rowData.at(16);   // 状态列（17=操作员）
+                if (c == 13 && state == QStringLiteral("待生产")) {
                     // 已派工但待生产的任务也允许改派机台
                     cell->setFlags(cell->flags() | Qt::ItemIsEditable);
-                } else if (c == 14 && (state == QStringLiteral("待生产")
+                } else if (c == 16 && (state == QStringLiteral("待生产")
                                        || state == QStringLiteral("进行中"))) {
                     cell->setFlags(cell->flags() | Qt::ItemIsEditable);
                 }
@@ -1708,7 +2242,8 @@ void CutTaskPage::refreshTasks()
             fillRow(r, { QString::number(r + 1), QStringLiteral("待确认 %1").arg(stampNo),
                 batchNames.value(t.batchId), batchNos.value(t.batchId),
                 QString::number(t.seq), t.circuit,
-                t.section, t.color, t.wireLength, t.workLeft, t.workRight,
+                t.section, t.color, t.wireLength, t.terminalLeft, t.terminalRight,
+                t.workLeft, t.workRight,
                 unassigned ? QString() : machineNames.value(t.machineId),
                 QString::number(t.quantity), QStringLiteral("0"),
                 unassigned ? QStringLiteral("未分配") : QStringLiteral("待确认"),
@@ -1726,7 +2261,8 @@ void CutTaskPage::refreshTasks()
         fillRow(r, { QString::number(r + 1), taskNo(t, 0),
             batchNames.value(t.batchId), batchNos.value(t.batchId),
             QString::number(t.seq), t.circuit,
-            t.section, t.color, t.wireLength, t.workLeft, t.workRight,
+            t.section, t.color, t.wireLength, t.terminalLeft, t.terminalRight,
+            t.workLeft, t.workRight,
             machineNames.value(t.machineId), QString::number(t.quantity),
             QString::number(t.doneQty), CutTask::statusText(t.status), t.operName }, 0);
         setRowTip(r, t);
@@ -1734,14 +2270,13 @@ void CutTaskPage::refreshTasks()
     }
     // 列宽填满表格可视区：所有列一屏显示；文字过长自动换行；彻底禁止横向滚动
     QHeaderView *hh = m_taskTable->horizontalHeader();
-    hh->setMinimumSectionSize(60);                     // 全局最小列宽，允许更窄
+    hh->setMinimumSectionSize(48);                     // 全局最小列宽，允许更窄
     // 先设固定宽度（缩小总和让小窗口也能容下）
-    const int fixedWidths[] = { 48, 130, 100, 70, 60, 64, 56, 54, 64, 110, 110, 72, 54, 54, 72, 72 };
+    const int fixedWidths[] = { 44, 120, 84, 64, 52, 54, 50, 48, 56, 70, 70, 88, 88, 64, 48, 48, 64, 64 };
     for (int c = 0; c < headers.size(); ++c) {
         m_taskTable->setColumnWidth(c, fixedWidths[c]);
-        // Stretch 列：型号(2)、左压前作业(9)、右压前作业(10) 吸收剩余空间
-        // 固定列：序号(0)、任务号(1)、批次号(3)、原表序号(4)、回路(5)、截面(6)、颜色(7)、长度(8)、机台(11)、状态(14)、操作员(15)
-        if (c == 2 || c == 9 || c == 10)
+        // Stretch 列：型号(2)、左端子(9)、右端子(10)、左压前(11)、右压前(12) 吸收剩余空间
+        if (c == 2 || c == 9 || c == 10 || c == 11 || c == 12)
             hh->setSectionResizeMode(c, QHeaderView::Stretch);
         else
             hh->setSectionResizeMode(c, QHeaderView::Fixed);
@@ -1752,36 +2287,64 @@ void CutTaskPage::refreshTasks()
         m_taskTable->setRowHeight(r, 84);
     m_taskTable->horizontalScrollBar()->setValue(0);
 
+    // 左下角统计：全机台 → 各机台分布；选特定机台 → 只显示该机能任务
+    const bool allMachines = (machineId <= 0);
+    QHash<int, int> machineTaskCount;
+    QHash<int, int> machineDoneCount;
+    QSet<QString> wireKeys;   // 线材去重键：section|color
+    int otherId = 0;
+    for (const CutMachine &m : machines) {
+        if (m.code == QLatin1String("OTHER") || m.name == QStringLiteral("其他")) otherId = m.id;
+    }
+    for (const CutTask &t : tasks) {
+        int mid = t.machineId > 0 ? t.machineId : otherId;
+        machineTaskCount[mid] += 1;
+        if (t.status == 3) machineDoneCount[mid] += 1;
+        wireKeys.insert(t.section + QLatin1Char('|') + t.color);
+    }
+    for (const CutTask &t : visiblePreviews)
+        wireKeys.insert(t.section + QLatin1Char('|') + t.color);
+
     QString info;
     if (tasks.isEmpty()) {
         info = previewCount > 0
             ? QStringLiteral("当前筛选无派工中任务；预览 %1 条待确认分配").arg(previewCount)
             : QStringLiteral("当前筛选暂无派工中任务");
-    } else {
-        info = QStringLiteral("派工中任务共 %1 条，已完成 %2 条")
+    } else if (allMachines) {
+        info = QStringLiteral("总计任务 %1 条，已完成 %2 条")
             .arg(tasks.size()).arg(done);
-        if (previewCount > 0)
-            info += QStringLiteral("；另有 %1 条待确认分配").arg(previewCount);
+        QStringList dist;
+        for (const CutMachine &m : machines) {
+            if (!machineTaskCount.contains(m.id)) continue;
+            dist << QStringLiteral("%1 %2条（已完成%3）")
+                .arg(m.name).arg(machineTaskCount[m.id]).arg(machineDoneCount.value(m.id, 0));
+        }
+        if (machineTaskCount.contains(0)) {
+            dist << QStringLiteral("未分配 %1条").arg(machineTaskCount[0]);
+        }
+        info += QStringLiteral("；%1").arg(dist.join(QStringLiteral("、")));
+    } else {
+        // 选特定机台：显示该机能情况
+        const int mc = machineTaskCount.value(machineId, 0);
+        const int md = machineDoneCount.value(machineId, 0);
+        info = QStringLiteral("%1 任务 %2 条，已完成 %3 条")
+            .arg(machineNames.value(machineId))
+            .arg(mc).arg(md);
     }
-    // 预览分布只统计当前筛选下真正显示的行，不能拿全局 m_previewTasks 冒充当前计划的任务数
+    if (previewCount > 0)
+        info += QStringLiteral("；另有 %1 条待确认分配").arg(previewCount);
+
+    // 预览分布只统计当前筛选下真正显示的行
     if (!visiblePreviews.isEmpty()) {
         QHash<int, int> load;
         for (const CutTask &t : visiblePreviews) ++load[t.machineId];
-        int otherId = 0;
-        for (const CutMachine &m : machines) {
-            if (m.code == QLatin1String("OTHER") || m.name == QStringLiteral("其他")) {
-                otherId = m.id;
-                break;
-            }
-        }
-        // 未分配(0)统一并入「其他」，并放到最后显示
         if (otherId > 0 && load.contains(0)) {
             load[otherId] += load.value(0);
             load.remove(0);
         }
         QList<int> order;
         for (const CutMachine &m : machines) {
-            if (m.id != otherId) order << m.id;   // cutMachines() 已按 id 排序：一号机~五号机
+            if (m.id != otherId) order << m.id;
         }
         if (otherId > 0) order << otherId;
         else if (load.contains(0)) order << 0;
@@ -1797,14 +2360,44 @@ void CutTaskPage::refreshTasks()
         }
         info += QStringLiteral("；预览机台分布：%1").arg(dist.join(QStringLiteral("、")));
     }
+    if (!wireKeys.isEmpty())
+        info += QStringLiteral("；线材 %1 条").arg(wireKeys.size());
     m_lblTaskInfo->setText(info);
-    m_btnCommit->setEnabled(m_ruleEditable && !m_previewTasks.isEmpty());
+
+    // 按钮状态机：只看当前任务组的待生产任务，撤回到 0 后能正确恢复「确认派工」
+    bool hasPendingDispatched = false;
+    for (const CutTask &t : tasks) {
+        if (dispatchingIds.contains(t.planId) && t.id > 0 && t.status == 1) {
+            hasPendingDispatched = true;
+            break;
+        }
+    }
+    m_dispatchCommitted = hasPendingDispatched;
+
+    // 已确认派工后禁止再智能分配；撤回派工后自动恢复可用
+    m_btnAutoDispatch->setEnabled(m_ruleEditable && !m_dispatchCommitted);
+    if (m_dispatchCommitted) {
+        m_btnCommit->setText(QStringLiteral("撤回派工"));
+        m_btnCommit->setToolTip(QStringLiteral("撤回任务组 %1 里的「待生产」任务，让它们回到未分配状态，之后可重新智能分配。其它组、进行中/已完成不动。").arg(m_taskGroup));
+        m_btnCommit->setObjectName(QStringLiteral("btnDanger"));
+        m_btnCommit->setEnabled(m_ruleEditable);
+        // 强制样式刷新
+        m_btnCommit->style()->unpolish(m_btnCommit);
+        m_btnCommit->style()->polish(m_btnCommit);
+    } else {
+        m_btnCommit->setText(QStringLiteral("确认派工"));
+        m_btnCommit->setToolTip(QStringLiteral("把表格中待确认的预览任务正式派到各机台"));
+        m_btnCommit->setObjectName(QStringLiteral("btnEntry"));
+        m_btnCommit->setEnabled(m_ruleEditable && !m_previewTasks.isEmpty());
+        m_btnCommit->style()->unpolish(m_btnCommit);
+        m_btnCommit->style()->polish(m_btnCommit);
+    }
 }
 
 // 预览行的机台格被用户修改：校验机台并写回 m_previewTasks
 void CutTaskPage::onTaskCellChanged(int row, int column)
 {
-    if (column != 11 || row < 0 || row >= m_taskTable->rowCount()) return;
+    if (column != 13 || row < 0 || row >= m_taskTable->rowCount()) return;
     QTableWidgetItem *idCell = m_taskTable->item(row, 0);
     QTableWidgetItem *machineCell = m_taskTable->item(row, column);
     if (!idCell || !machineCell) return;
@@ -1879,7 +2472,7 @@ void CutTaskPage::onTaskCellChanged(int row, int column)
 // 正式任务状态被手动改为「已完成」：走原有完成回传接口写库
 void CutTaskPage::onTaskStatusChanged(int row, int column)
 {
-    if (column != 14 || row < 0 || row >= m_taskTable->rowCount()) return;
+    if (column != 16 || row < 0 || row >= m_taskTable->rowCount()) return;
     QTableWidgetItem *idCell = m_taskTable->item(row, 0);
     QTableWidgetItem *stateCell = m_taskTable->item(row, column);
     if (!idCell || !stateCell) return;
@@ -1888,7 +2481,7 @@ void CutTaskPage::onTaskStatusChanged(int row, int column)
 
     const QString newState = stateCell->text().trimmed();
     if (newState == QStringLiteral("待生产")) {
-        // 已完成 → 待生产：回退后机台端可重新开工
+        // 进行中/已完成 → 待生产：回退后机台端可重新开工
         if (!m_ruleEditable) {
             NdMessageBox::information(this, QStringLiteral("回退待生产"),
                 QStringLiteral("请先登录，再把任务回退为待生产。"));
@@ -1896,14 +2489,14 @@ void CutTaskPage::onTaskStatusChanged(int row, int column)
             return;
         }
         if (!NdMessageBox::question(this, QStringLiteral("回退待生产"),
-                QStringLiteral("确定把该任务从「已完成」回退为「待生产」吗？\n完成数量将清零，机台端可重新开工。"))) {
+                QStringLiteral("确定把该任务从「进行中/已完成」回退为「待生产」吗？\n完成数量将清零，机台端需刷新后重新开工。"))) {
             refreshTasks();
             return;
         }
         QString err;
         if (!DatabaseManager::instance().cutReopenTask(taskId, &err)) {
             NdMessageBox::information(this, QStringLiteral("回退失败"),
-                err.isEmpty() ? QStringLiteral("回退待生产失败，只有已完成任务可以回退。") : err);
+                err.isEmpty() ? QStringLiteral("回退待生产失败，只有进行中或已完成任务可以回退。") : err);
             refreshTasks();
             return;
         }
@@ -1942,6 +2535,144 @@ void CutTaskPage::onTaskStatusChanged(int row, int column)
     notifyDispatchChanged(this);
 }
 
+void CutTaskPage::onTaskContextMenu(const QPoint &pos)
+{
+    // 取选中行（支持 Ctrl+点击多选）
+    QSet<int> rows;
+    for (QModelIndex &idx : m_taskTable->selectionModel()->selectedRows())
+        rows.insert(idx.row());
+    if (rows.isEmpty()) {
+        const QModelIndex idx = m_taskTable->indexAt(pos);
+        if (idx.isValid()) rows.insert(idx.row());
+    }
+    if (rows.isEmpty()) return;
+
+    // 收集行信息：正式任务（taskId>0）+ 待确认预览行（previewIdx>0）都支持批量改机台
+    struct RowInfo { int row; int taskId; int previewIdx; int machineId; QString state; };
+    QList<RowInfo> infos;
+    int dbCount = 0, previewCount = 0;
+    for (int r : rows) {
+        QTableWidgetItem *head = m_taskTable->item(r, 0);
+        if (!head) continue;
+        const int tid = head->data(Qt::UserRole + 1).toInt();
+        const int pidx = head->data(Qt::UserRole).toInt();
+        if (tid <= 0 && pidx <= 0) continue;
+        const int mid = m_taskTable->item(r, 13) ? m_taskTable->item(r, 13)->data(Qt::UserRole).toInt() : 0;
+        const QString st = m_taskTable->item(r, 16) ? m_taskTable->item(r, 16)->text() : QString();
+        infos.append({r, tid, pidx, mid, st});
+        if (tid > 0) ++dbCount; else ++previewCount;
+    }
+    if (infos.isEmpty()) return;
+
+    const QList<CutMachine> machines = DatabaseManager::instance().cutMachines();
+    const int col = m_taskTable->columnAt(pos.x());
+    QMenu menu(m_taskTable);
+    menu.setStyleSheet(QStringLiteral(
+        "QMenu{background:#22293C;border:1px solid #3A4256;border-radius:6px;color:#E8EDF5;padding:4px 0;}"
+        "QMenu::item{padding:6px 18px;}"
+        "QMenu::item:selected{background:#2A3F5F;}"));
+
+    // 菜单一：批量改派机台（所有行都支持）
+    QMenu *mMachine = menu.addMenu(QStringLiteral("批量改派机台（%1 条）").arg(infos.size()));
+    for (const CutMachine &m : machines) {
+        QAction *a = mMachine->addAction(m.name);
+        a->setData(m.id);
+    }
+
+    // 菜单二：批量改状态（仅对已派工的正式任务有效）
+    QMenu *mState = nullptr;
+    if (dbCount > 0) {
+        mState = menu.addMenu(QStringLiteral("批量改状态（%1 条正式任务）").arg(dbCount));
+        if (m_ruleEditable) {
+            QAction *a1 = mState->addAction(QStringLiteral("→ 已完成"));
+            a1->setData(QStringLiteral("done"));
+            QAction *a2 = mState->addAction(QStringLiteral("→ 待生产（回退，完成数量清零）"));
+            a2->setData(QStringLiteral("pending"));
+        } else {
+            mState->addAction(QStringLiteral("（请先登录再批量改状态）"))->setEnabled(false);
+        }
+    }
+
+    // 右击机台列默认高亮改派菜单
+    if (col == 13) mMachine->setActiveAction(mMachine->actions().first());
+
+    QAction *chosen = menu.exec(m_taskTable->mapToGlobal(pos));
+    if (!chosen) return;
+
+    QString err;
+    if (chosen->data().canConvert<int>()) {
+        // 批量改派：预览行直接改 m_previewTasks，正式任务走 DB
+        const int newMid = chosen->data().toInt();
+        int dbOk = 0, dbFail = 0, previewOk = 0;
+        for (const RowInfo &x : infos) {
+            if (x.previewIdx > 0) {
+                if (x.previewIdx - 1 >= 0 && x.previewIdx - 1 < m_previewTasks.size()) {
+                    m_previewTasks[x.previewIdx - 1].machineId = newMid;
+                    ++previewOk;
+                }
+            } else if (x.taskId > 0) {
+                QString e;
+                if (DatabaseManager::instance().cutRetask(x.taskId, newMid, &e)) ++dbOk;
+                else { ++dbFail; if (err.isEmpty()) err = e; }
+            }
+        }
+        refreshTasks();
+        QStringList parts;
+        if (previewOk > 0) parts << QStringLiteral("预览 %1 条").arg(previewOk);
+        if (dbOk > 0) parts << QStringLiteral("正式 %1 条").arg(dbOk);
+        if (dbFail > 0) {
+            NdMessageBox::information(this, QStringLiteral("部分失败"),
+                QStringLiteral("成功 %1，失败 %2 条：%3").arg(parts.join(QStringLiteral("、"))).arg(dbFail).arg(err));
+        } else {
+            NdMessageBox::information(this, QStringLiteral("批量改派完成"),
+                QStringLiteral("已将 %1 改派到 %2。").arg(parts.join(QStringLiteral("、"))).arg(chosen->text()));
+            notifyDispatchChanged(this);
+        }
+    } else if (chosen->data().toString() == QLatin1String("done")) {
+        // 批量改已完成（仅正式任务）
+        int ok = 0, fail = 0;
+        for (const RowInfo &x : infos) {
+            if (x.taskId <= 0) continue;   // 预览行跳过
+            if (x.state == QStringLiteral("已完成")) { ++ok; continue; }
+            QString e;
+            int qty = 1;
+            QTableWidgetItem *qtyCell = m_taskTable->item(x.row, 14);
+            if (qtyCell) { bool ok2 = false; const int n = qtyCell->text().toInt(&ok2); if (ok2 && n > 0) qty = n; }
+            if (DatabaseManager::instance().cutFinishTask(x.taskId, qty, m_currentUser, &e)) ++ok;
+            else { ++fail; if (err.isEmpty()) err = e; }
+        }
+        refreshTasks();
+        if (fail == 0) {
+            NdMessageBox::information(this, QStringLiteral("批量标记完成"),
+                QStringLiteral("已将 %1 条正式任务标记为已完成。").arg(ok));
+            notifyDispatchChanged(this);
+        } else {
+            NdMessageBox::information(this, QStringLiteral("部分失败"),
+                QStringLiteral("成功 %1 条，失败 %2 条：%3").arg(ok).arg(fail).arg(err));
+        }
+    } else if (chosen->data().toString() == QLatin1String("pending")) {
+        // 批量回退待生产（进行中/已完成的正式任务）
+        int ok = 0, fail = 0, skipped = 0;
+        for (const RowInfo &x : infos) {
+            if (x.taskId <= 0) continue;   // 预览行跳过
+            if (x.state != QStringLiteral("进行中") && x.state != QStringLiteral("已完成")) { ++skipped; continue; }
+            QString e;
+            if (DatabaseManager::instance().cutReopenTask(x.taskId, &e)) ++ok;
+            else { ++fail; if (err.isEmpty()) err = e; }
+        }
+        refreshTasks();
+        if (fail == 0) {
+            NdMessageBox::information(this, QStringLiteral("批量回退待生产"),
+                QStringLiteral("已将 %1 条进行中/已完成任务回退为待生产。").arg(ok)
+                + (skipped > 0 ? QStringLiteral("（%1 条当前不是进行中/已完成，已跳过）").arg(skipped) : QString()));
+            notifyDispatchChanged(this);
+        } else {
+            NdMessageBox::information(this, QStringLiteral("部分失败"),
+                QStringLiteral("成功 %1 条，失败 %2 条：%3").arg(ok).arg(fail).arg(err));
+        }
+    }
+}
+
 // ==================== 线束管理 ====================
 void CutTaskPage::refreshBatchTable()
 {
@@ -1954,8 +2685,13 @@ void CutTaskPage::refreshBatchTable()
     m_batchTable->setRowCount(batches.size());
     for (int r = 0; r < batches.size(); ++r) {
         const CutBatch &b = batches.at(r);
-        QTableWidgetItem *idItem = centeredItem(QString::number(b.id));
+        // 线束ID显示连续序号（与「计划ID」一致）：删除后刷新自动重排 1..N，
+        // 真实数据库 id 存 UserRole 供创建计划/删除使用，tooltip 里保留便于核对。
+        const int displayId = batches.size() - r;   // batches 按 id 倒序，最新序号最大
+        QTableWidgetItem *idItem = centeredItem(QString::number(displayId));
         idItem->setData(Qt::UserRole, b.id);
+        idItem->setFlags(idItem->flags() & ~Qt::ItemIsEditable);
+        idItem->setToolTip(QStringLiteral("数据库线束ID：%1（显示序号随删除自动重排）").arg(b.id));
         m_batchTable->setItem(r, 0, idItem);
         const QStringList row = { QString(), b.name, b.batchNo, b.fileName,
             QString::number(b.totalRows), b.creator, b.createdAt };
@@ -1995,14 +2731,34 @@ void CutTaskPage::onBatchSearch()
 }
 
 // ==================== 生产计划管理 ====================
+// 只有非派工中的计划允许删除；派工中计划必须先取消派工中。
+void CutTaskPage::updatePlanDeleteButton()
+{
+    if (!m_btnPlanDelete) return;
+    bool canDelete = false;
+    if (m_selectedPlanId > 0) {
+        for (const CutPlan &p : m_plans) {
+            if (p.id == m_selectedPlanId) {
+                canDelete = !p.dispatching;
+                break;
+            }
+        }
+    }
+    m_btnPlanDelete->setEnabled(m_ruleEditable && canDelete);
+    m_btnPlanDelete->setToolTip(canDelete
+        ? QStringLiteral("删除选中的非派工中计划")
+        : QStringLiteral("派工中的计划不能删除，请先取消派工中"));
+}
+
 void CutTaskPage::refreshPlanTable()
 {
     m_plans = DatabaseManager::instance().cutPlans();
-    const QStringList headers = { QStringLiteral("计划ID"), QStringLiteral("型号"),
-        QStringLiteral("计划日期"), QStringLiteral("派工中"), QStringLiteral("明细数"),
-        QStringLiteral("已派工数"), QStringLiteral("每条数量"), QStringLiteral("创建人"),
-        QStringLiteral("创建时间") };
-    const int qtyCol = 6;
+    const QStringList headers = { QStringLiteral("计划ID"), QStringLiteral("计划号"),
+        QStringLiteral("型号"),
+        QStringLiteral("计划日期"), QStringLiteral("派工中"), QStringLiteral("任务组"),
+        QStringLiteral("明细数"), QStringLiteral("已派工数"), QStringLiteral("每条数量"),
+        QStringLiteral("创建人"), QStringLiteral("创建时间") };
+    const int qtyCol = 8;
     m_planTable->blockSignals(true);   // 填表不触发 cellChanged，避免反复写库
     m_planTable->clear();
     setCenteredHeaders(m_planTable, headers);
@@ -2020,14 +2776,27 @@ void CutTaskPage::refreshPlanTable()
         idItem->setFlags(idItem->flags() & ~Qt::ItemIsEditable);
         idItem->setToolTip(QStringLiteral("数据库计划ID：%1（显示序号随删除自动重排）").arg(p.id));
         m_planTable->setItem(r, 0, idItem);
-        const QStringList row = { QString(), p.name, p.planDate,
+        // 计划号 = 计划日期(yyyyMMdd) + 真实计划ID，与任务号「计划号-原表序号」保持一致
+        const QString planNo = p.planDate.isEmpty()
+            ? QStringLiteral("计划%1").arg(p.id)
+            : QString(p.planDate).remove(QLatin1Char('-'))
+                  + QLatin1Char('-') + QString::number(p.id);
+        const QStringList row = { QString(), planNo, p.name, p.planDate,
             p.dispatching ? QStringLiteral("是") : QStringLiteral("否"),
+            p.dispatching ? p.taskGroup : QStringLiteral("—"),
             QString::number(p.totalRows), QString::number(p.taskCount),
             QString::number(p.quantity), p.creator, p.createdAt };
         for (int c = 1; c < row.size(); ++c) {
             QTableWidgetItem *it = centeredItem(row.at(c));
-            if (c == 3 && p.dispatching) it->setForeground(QColor(QStringLiteral("#5FD08A")));
-            if (c == qtyCol) {
+            if (c == 1) {
+                it->setToolTip(QStringLiteral("任务号 = 计划号-原表序号，如 %1-12").arg(planNo));
+            }
+            if (c == 4 && p.dispatching) it->setForeground(QColor(QStringLiteral("#5FD08A")));
+            if (c == 5 && p.dispatching) {
+                it->setFlags(it->flags() | Qt::ItemIsEditable);
+                it->setForeground(QColor(QStringLiteral("#7FB6F5")));
+                it->setToolTip(QStringLiteral("双击下拉更换该计划所属任务组"));
+            } else if (c == qtyCol) {
                 it->setFlags(it->flags() | Qt::ItemIsEditable);
                 it->setForeground(QColor(QStringLiteral("#FFD479")));
                 it->setToolTip(QStringLiteral("双击修改：该计划每条任务的生产数量（根）"));
@@ -2039,10 +2808,10 @@ void CutTaskPage::refreshPlanTable()
         if (p.dispatching) ++dispatchingCount;
     }
     m_planTable->blockSignals(false);
-    // 列宽填满窗口：型号(1)、创建时间(8) 吸收剩余空间，其余按内容定宽
+    // 列宽填满窗口：型号(2)、创建时间(10) 吸收剩余空间，其余按内容定宽
     QHeaderView *hh = m_planTable->horizontalHeader();
     hh->setMinimumSectionSize(60);
-    const int fixedWidths[] = { 80, 0, 110, 80, 80, 90, 90, 90, 0 };
+    const int fixedWidths[] = { 70, 110, 0, 100, 70, 70, 70, 80, 80, 80, 0 };
     for (int c = 0; c < headers.size(); ++c) {
         if (fixedWidths[c] > 0) {
             m_planTable->setColumnWidth(c, fixedWidths[c]);
@@ -2056,7 +2825,7 @@ void CutTaskPage::refreshPlanTable()
     for (int r = 0; r < m_planTable->rowCount(); ++r) {
         bool show = kw.isEmpty();
         if (!show) {
-            for (int c : {1, 2}) {
+            for (int c : {1, 2, 3}) {   // 计划号 / 型号 / 计划日期
                 QTableWidgetItem *it = m_planTable->item(r, c);
                 if (it && it->text().contains(kw, Qt::CaseInsensitive)) { show = true; break; }
             }
@@ -2065,6 +2834,7 @@ void CutTaskPage::refreshPlanTable()
     }
     m_lblPlanInfo->setText(QStringLiteral("共 %1 个计划，%2 个派工中（双击「每条数量」可修改）")
                            .arg(m_plans.size()).arg(dispatchingCount));
+    updatePlanDeleteButton();
 }
 
 void CutTaskPage::onPlanSearch()
@@ -2074,13 +2844,36 @@ void CutTaskPage::onPlanSearch()
 
 void CutTaskPage::onPlanCellChanged(int row, int column)
 {
-    const int qtyCol = 6;
-    if (row < 0 || column != qtyCol) return;
+    const int qtyCol = 8;
+    const int groupCol = 5;
+    if (row < 0) return;
     QTableWidgetItem *idItem = m_planTable->item(row, 0);
-    QTableWidgetItem *qtyItem = m_planTable->item(row, qtyCol);
-    if (!idItem || !qtyItem) return;
+    if (!idItem) return;
     const int planId = idItem->data(Qt::UserRole).toInt();
     if (planId <= 0) return;
+
+    // 任务组下拉改组
+    if (column == groupCol) {
+        QTableWidgetItem *groupItem = m_planTable->item(row, groupCol);
+        const QString g = groupItem ? groupItem->text().trimmed().toUpper() : QString();
+        if (!QStringLiteral("ABCD").contains(g)) { refreshPlanTable(); return; }
+        for (const CutPlan &p : m_plans)
+            if (p.id == planId && p.taskGroup == g) return;   // 值没变
+        QString err;
+        if (!DatabaseManager::instance().cutSetPlanGroup(planId, g, &err)) {
+            NdMessageBox::information(this, QStringLiteral("调整任务组失败"),
+                err.isEmpty() ? QStringLiteral("调整任务组失败。") : err);
+            refreshPlanTable();
+            return;
+        }
+        refreshPlanTable();
+        refreshBatches();
+        refreshTasks();
+        return;
+    }
+    if (column != qtyCol) return;
+    QTableWidgetItem *qtyItem = m_planTable->item(row, qtyCol);
+    if (!qtyItem) return;
     bool ok = false;
     const int qty = qtyItem->text().trimmed().toInt(&ok);
     if (!ok || qty <= 0) {
@@ -2108,6 +2901,7 @@ void CutTaskPage::onPlanTableClicked(int row, int column)
     m_selectedPlanId = 0;
     if (row >= 0 && m_planTable->item(row, 0))
         m_selectedPlanId = m_planTable->item(row, 0)->data(Qt::UserRole).toInt();
+    updatePlanDeleteButton();
 }
 
 void CutTaskPage::onPlanToggleDispatching()
@@ -2186,9 +2980,19 @@ void CutTaskPage::onCreatePlan()
 
     const QString dateStr = dateEdit->date().toString(QStringLiteral("yyyy-MM-dd"));
     const int qty = qtyEdit->value();
+    // 同一线束同一天只能建一个计划：先给出明确提示，避免建出重复任务副本
+    for (const CutPlan &p : DatabaseManager::instance().cutPlans()) {
+        if (p.harnessId != harnessId || p.planDate != dateStr) continue;
+        NdMessageBox::information(this, QStringLiteral("不能重复创建计划"),
+            QStringLiteral("该线束在 %1 已有计划：\n"
+                           "明细 %2 条，每条数量 %3，创建于 %4。\n\n"
+                           "同一天同一线束只能有一个计划；如需调整数量，"
+                           "请在上方「生产计划」列表双击该计划的「每条数量」修改。")
+                .arg(p.planDate).arg(p.totalRows).arg(p.quantity).arg(p.createdAt));
+        return;
+    }
     QString err;
-    const int id = DatabaseManager::instance().cutCreatePlan(harnessId, dateStr, m_currentUser, &err, qty);
-    if (id <= 0) {
+    if (DatabaseManager::instance().cutCreatePlan(harnessId, dateStr, m_currentUser, &err, qty) <= 0) {
         NdMessageBox::information(this, QStringLiteral("创建失败"),
             err.isEmpty() ? QStringLiteral("创建计划失败。") : err);
         return;
@@ -2196,9 +3000,6 @@ void CutTaskPage::onCreatePlan()
     refreshPlanTable();
     refreshBatches();
     refreshTasks();
-    NdMessageBox::information(this, QStringLiteral("创建完成"),
-        QStringLiteral("计划「%1 / %2」已创建，每条任务 %3 根。\n在计划列表中选中它并点「设为派工中」，即可参与智能分配。")
-        .arg(model, dateStr, QString::number(qty)));
 }
 
 void CutTaskPage::onDeleteBatch()
@@ -2209,9 +3010,9 @@ void CutTaskPage::onDeleteBatch()
             QStringLiteral("请先在下方列表中选中要删除的线束。"));
         return;
     }
-    // UserRole 是首选；旧列表/异常刷新丢失 UserRole 时退回第 0 列文本，避免把 0 当 ID 传下去
-    int batchId = m_batchTable->item(row, 0)->data(Qt::UserRole).toInt();
-    if (batchId <= 0) batchId = m_batchTable->item(row, 0)->text().trimmed().toInt();
+    // 第 0 列现在显示的是连续序号，不是真实 ID；只能从 UserRole 取，
+    // 不能退回读列文本，否则会删错线束。
+    const int batchId = m_batchTable->item(row, 0)->data(Qt::UserRole).toInt();
     const QString name = m_batchTable->item(row, 1) ? m_batchTable->item(row, 1)->text() : QString();
     if (batchId <= 0) {
         refreshBatchTable();
@@ -2456,74 +3257,229 @@ void CutTaskPage::onRuleDelete()
 // ==================== 已导入线束 / 历史计划 ====================
 void CutTaskPage::onTabChanged(int index)
 {
-    // Tab 顺序：0 下线表导入 / 1 任务与派工 / 2 派单规则 / 3 已导入线束 / 4 历史计划
+    // Tab 顺序：0 下线表导入 / 1 已导入线束 / 2 生产计划 / 3 任务与派工
+    //           4 派单规则 / 5 历史计划 / 6 任务查询 / 7 线束压接
     // 只有切到新页才查数据，避免进下线任务页时多发 HTTP 拖慢界面
-    if (index == 3) {
+    if (index == 1) {
         refreshHarnessList();
         refreshHarnessDetail();
-    } else if (index == 4) {
+    } else if (index == 2) {
+        refreshPlanTable();
+    } else if (index == 5) {
         refreshHistoryPlanList();
         refreshHistoryDetail();
+    } else if (index == 6) {
+        refreshWorkload();
+    } else if (index == 7) {
+        refreshCrimpList();
     }
+}
+
+// ==================== 任务查询：工作量统计 ====================
+void CutTaskPage::onWorkloadSearch()
+{
+    refreshWorkload();
+}
+
+void CutTaskPage::refreshWorkload()
+{
+    if (!m_workloadTable) return;
+    if (m_workloadStart && m_workloadEnd && m_workloadStart->date() > m_workloadEnd->date()) {
+        NdMessageBox::information(this, QStringLiteral("任务查询"),
+                                  QStringLiteral("开始日期不能晚于结束日期。"));
+        return;
+    }
+    const QString start = m_workloadStart
+        ? m_workloadStart->date().toString(QStringLiteral("yyyy-MM-dd")) : QString();
+    const QString end = m_workloadEnd
+        ? m_workloadEnd->date().toString(QStringLiteral("yyyy-MM-dd")) : QString();
+    const bool byOperator = m_rbWorkloadOperator && m_rbWorkloadOperator->isChecked();
+
+    QString err;
+    const QList<CutWorkloadRow> rows =
+        DatabaseManager::instance().cutWorkload(start, end, byOperator, &err);
+    if (!err.isEmpty())
+        NdMessageBox::warning(this, QStringLiteral("任务查询"), err);
+
+    const QStringList headers = { QStringLiteral("机台 / 操作员"), QStringLiteral("线材种类"),
+                                  QStringLiteral("回路总数"), QStringLiteral("下线总长(m)") };
+    m_workloadTable->clear();
+    m_workloadTable->setRowCount(0);
+    setCenteredHeaders(m_workloadTable, headers);
+    m_workloadTable->setRowCount(rows.size());
+    int kinds = 0, circuits = 0;
+    double total = 0;
+    for (int r = 0; r < rows.size(); ++r) {
+        const CutWorkloadRow &w = rows.at(r);
+        m_workloadTable->setItem(r, 0, centeredItem(w.name));
+        m_workloadTable->setItem(r, 1, centeredItem(QString::number(w.wireKinds)));
+        m_workloadTable->setItem(r, 2, centeredItem(QString::number(w.circuitCount)));
+        m_workloadTable->setItem(r, 3, centeredItem(QString::number(w.totalLength, 'f', 1)));
+        kinds += w.wireKinds;
+        circuits += w.circuitCount;
+        total += w.totalLength;
+    }
+    QHeaderView *hh = m_workloadTable->horizontalHeader();
+    hh->setMinimumSectionSize(80);
+    m_workloadTable->setColumnWidth(0, 240);
+    m_workloadTable->setColumnWidth(1, 110);
+    m_workloadTable->setColumnWidth(2, 110);
+    m_workloadTable->setColumnWidth(3, 140);
+    for (int c = 0; c < headers.size(); ++c)
+        hh->setSectionResizeMode(c, c == 0 ? QHeaderView::Stretch : QHeaderView::Fixed);
+    if (m_lblWorkloadInfo) {
+        m_lblWorkloadInfo->setText(QStringLiteral("共 %1 条统计 · 线材 %2 种 · 回路 %3 条 · 总长 %4 m")
+            .arg(rows.size()).arg(kinds).arg(circuits).arg(QString::number(total, 'f', 1)));
+    }
+}
+
+// ==================== 线束压接：压接图上传与管理 ====================
+void CutTaskPage::onCrimpPickPdf()
+{
+    const QString path = QFileDialog::getOpenFileName(this,
+        QStringLiteral("选择压接图"), QString(),
+        QStringLiteral("PDF 文件 (*.pdf);;所有文件 (*.*)"));
+    if (path.isEmpty()) return;
+    m_crimpPdfPath = path;
+    if (m_lblCrimpFile) m_lblCrimpFile->setText(QFileInfo(path).fileName());
+}
+
+void CutTaskPage::onCrimpUpload()
+{
+    if (m_currentUser.isEmpty()) {
+        NdMessageBox::information(this, QStringLiteral("线束压接"),
+                                  QStringLiteral("请先登录后再上传压接图。"));
+        return;
+    }
+    const QString model = m_cmbCrimpModel ? m_cmbCrimpModel->currentText().trimmed() : QString();
+    if (model.isEmpty() || model == QStringLiteral("全部型号")) {
+        NdMessageBox::information(this, QStringLiteral("线束压接"),
+                                  QStringLiteral("请选择或输入压接图对应的线束型号。"));
+        return;
+    }
+    if (m_crimpPdfPath.isEmpty()) {
+        NdMessageBox::information(this, QStringLiteral("线束压接"),
+                                  QStringLiteral("请先选择要上传的 PDF 文件。"));
+        return;
+    }
+    QFile f(m_crimpPdfPath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        NdMessageBox::warning(this, QStringLiteral("线束压接"),
+                              QStringLiteral("无法读取选中的 PDF 文件。"));
+        return;
+    }
+    const QByteArray data = f.readAll();
+    f.close();
+    QString err;
+    const int id = DatabaseManager::instance().cutSaveCrimpDrawing(
+        model, QFileInfo(m_crimpPdfPath).fileName(), data, &err);
+    if (id < 0) {
+        NdMessageBox::warning(this, QStringLiteral("线束压接"),
+            err.isEmpty() ? QStringLiteral("上传压接图失败。") : err);
+        return;
+    }
+    m_crimpPdfPath.clear();
+    if (m_lblCrimpFile) m_lblCrimpFile->setText(QStringLiteral("未选择文件"));
+    refreshCrimpList();
+    NdMessageBox::information(this, QStringLiteral("线束压接"), QStringLiteral("压接图已上传。"));
+}
+
+void CutTaskPage::onCrimpDelete()
+{
+    if (!m_crimpTable || m_crimpTable->currentRow() < 0) {
+        NdMessageBox::information(this, QStringLiteral("线束压接"),
+                                  QStringLiteral("请先选中要删除的压接图。"));
+        return;
+    }
+    QTableWidgetItem *it = m_crimpTable->item(m_crimpTable->currentRow(), 0);
+    const int id = it ? it->data(Qt::UserRole).toInt() : 0;
+    if (id <= 0) return;
+    if (!NdMessageBox::question(this, QStringLiteral("线束压接"),
+                                QStringLiteral("确认删除选中的压接图？"), true))
+        return;
+    QString err;
+    if (!DatabaseManager::instance().cutDeleteCrimpDrawing(id, &err)) {
+        NdMessageBox::warning(this, QStringLiteral("线束压接"),
+            err.isEmpty() ? QStringLiteral("删除压接图失败。") : err);
+        return;
+    }
+    refreshCrimpList();
+}
+
+void CutTaskPage::refreshCrimpList()
+{
+    if (!m_crimpTable) return;
+
+    // 型号下拉：已导入线束型号 + 已有压接图型号；可编辑，支持直接输入新型号
+    if (m_cmbCrimpModel) {
+        const QString current = m_cmbCrimpModel->currentText();
+        QStringList models;
+        for (const CutBatch &b : DatabaseManager::instance().cutBatches())
+            if (!b.name.isEmpty() && !models.contains(b.name)) models << b.name;
+        QString err;
+        for (const CrimpDrawing &d : DatabaseManager::instance().cutCrimpDrawings(QString(), &err))
+            if (!d.model.isEmpty() && !models.contains(d.model)) models << d.model;
+        m_cmbCrimpModel->clear();
+        m_cmbCrimpModel->addItem(QStringLiteral("全部型号"));
+        m_cmbCrimpModel->addItems(models);
+        if (!current.isEmpty()) m_cmbCrimpModel->setCurrentText(current);
+    }
+
+    const QString model = m_cmbCrimpModel ? m_cmbCrimpModel->currentText().trimmed() : QString();
+    const QString filter = (model.isEmpty() || model == QStringLiteral("全部型号")) ? QString() : model;
+    QString err;
+    const QList<CrimpDrawing> list = DatabaseManager::instance().cutCrimpDrawings(filter, &err);
+    if (!err.isEmpty())
+        NdMessageBox::warning(this, QStringLiteral("线束压接"), err);
+
+    const QStringList headers = { QStringLiteral("线束型号"), QStringLiteral("文件名"),
+                                  QStringLiteral("上传时间"), QStringLiteral("操作") };
+    m_crimpTable->clear();
+    m_crimpTable->setRowCount(0);
+    setCenteredHeaders(m_crimpTable, headers);
+    m_crimpTable->setRowCount(list.size());
+    for (int r = 0; r < list.size(); ++r) {
+        const CrimpDrawing &d = list.at(r);
+        QTableWidgetItem *name = centeredItem(d.model);
+        name->setData(Qt::UserRole, d.id);
+        m_crimpTable->setItem(r, 0, name);
+        m_crimpTable->setItem(r, 1, centeredItem(d.fileName));
+        m_crimpTable->setItem(r, 2, centeredItem(d.uploadedAt));
+        m_crimpTable->setItem(r, 3, centeredItem(QStringLiteral("删除")));
+    }
+    QHeaderView *hh = m_crimpTable->horizontalHeader();
+    hh->setMinimumSectionSize(70);
+    m_crimpTable->setColumnWidth(0, 300);
+    m_crimpTable->setColumnWidth(1, 280);
+    m_crimpTable->setColumnWidth(2, 170);
+    m_crimpTable->setColumnWidth(3, 80);
+    for (int c = 0; c < headers.size(); ++c)
+        hh->setSectionResizeMode(c, c == 0 || c == 1 ? QHeaderView::Stretch : QHeaderView::Fixed);
+    if (m_lblCrimpInfo)
+        m_lblCrimpInfo->setText(QStringLiteral("共 %1 个压接图").arg(list.size()));
+    if (m_btnCrimpUpload) m_btnCrimpUpload->setEnabled(!m_currentUser.isEmpty());
+    if (m_btnCrimpDelete) m_btnCrimpDelete->setEnabled(!m_currentUser.isEmpty() && list.size() > 0);
 }
 
 void CutTaskPage::refreshHarnessList()
 {
-    if (!m_harnessListTable) return;
-    const QList<CutBatch> batches = DatabaseManager::instance().cutBatches();
-    const QStringList headers = { QStringLiteral("型号"), QStringLiteral("明细数"),
-                                  QStringLiteral("导入时间") };
-    m_harnessListTable->clear();
-    m_harnessListTable->setRowCount(0);
-    setCenteredHeaders(m_harnessListTable, headers);
-    m_harnessListTable->setRowCount(batches.size());
-    for (int r = 0; r < batches.size(); ++r) {
-        const CutBatch &b = batches.at(r);
-        QTableWidgetItem *name = centeredItem(b.name);
-        name->setData(Qt::UserRole, b.id);
-        name->setToolTip(QStringLiteral("批次号：%1\n来源文件：%2")
-                         .arg(b.batchNo, b.fileName));
-        m_harnessListTable->setItem(r, 0, name);
-        m_harnessListTable->setItem(r, 1, centeredItem(QString::number(b.totalRows)));
-        m_harnessListTable->setItem(r, 2, centeredItem(b.createdAt));
-    }
-    QHeaderView *hh = m_harnessListTable->horizontalHeader();
-    hh->setMinimumSectionSize(60);
-    m_harnessListTable->setColumnWidth(1, 70);
-    m_harnessListTable->setColumnWidth(2, 150);
-    for (int c = 0; c < headers.size(); ++c)
-        hh->setSectionResizeMode(c, c == 0 ? QHeaderView::Stretch : QHeaderView::Fixed);
+    refreshBatchTable();
+    if (!m_batchTable) return;
 
-    // 搜索：型号 / 批次号 / 来源文件（与「图纸查询」一致：回车或点搜索才过滤）
-    const QString kw = m_edtHarnessViewSearch ? m_edtHarnessViewSearch->text().trimmed() : QString();
-    int shown = 0;
-    for (int r = 0; r < batches.size(); ++r) {
-        const CutBatch &b = batches.at(r);
-        const bool visible = kw.isEmpty()
-            || b.name.contains(kw, Qt::CaseInsensitive)
-            || b.batchNo.contains(kw, Qt::CaseInsensitive)
-            || b.fileName.contains(kw, Qt::CaseInsensitive);
-        m_harnessListTable->setRowHidden(r, !visible);
-        if (visible) ++shown;
-    }
-    m_lblHarnessViewInfo->setText(QStringLiteral("共 %1 套线束，当前显示 %2 套")
-                                  .arg(batches.size()).arg(shown));
-
-    // 保持之前选中的型号；没有则自动选第一个可见行
     int selectRow = -1;
-    for (int r = 0; r < batches.size(); ++r) {
-        QTableWidgetItem *it = m_harnessListTable->item(r, 0);
+    for (int r = 0; r < m_batchTable->rowCount(); ++r) {
+        QTableWidgetItem *it = m_batchTable->item(r, 0);
         if (it && it->data(Qt::UserRole).toInt() == m_selectedHarnessId
-            && !m_harnessListTable->isRowHidden(r)) { selectRow = r; break; }
+            && !m_batchTable->isRowHidden(r)) { selectRow = r; break; }
     }
     if (selectRow < 0) {
-        for (int r = 0; r < batches.size(); ++r) {
-            if (!m_harnessListTable->isRowHidden(r)) { selectRow = r; break; }
+        for (int r = 0; r < m_batchTable->rowCount(); ++r) {
+            if (!m_batchTable->isRowHidden(r)) { selectRow = r; break; }
         }
     }
     if (selectRow >= 0) {
-        m_harnessListTable->selectRow(selectRow);
-        m_selectedHarnessId = m_harnessListTable->item(selectRow, 0)->data(Qt::UserRole).toInt();
+        m_batchTable->selectRow(selectRow);
+        m_selectedHarnessId = m_batchTable->item(selectRow, 0)->data(Qt::UserRole).toInt();
     } else {
         m_selectedHarnessId = 0;
     }
@@ -2544,9 +3500,9 @@ void CutTaskPage::refreshHarnessDetail()
 
     QString err;
     const QList<CutItem> items = DatabaseManager::instance().cutItems(m_selectedHarnessId, &err);
-    if (!err.isEmpty())
-        m_lblHarnessViewInfo->setText(m_lblHarnessViewInfo->text()
-                                      + QStringLiteral("（明细读取失败：%1）").arg(err));
+    if (!err.isEmpty() && m_lblBatchInfo)
+        m_lblBatchInfo->setText(m_lblBatchInfo->text()
+                                + QStringLiteral("（明细读取失败：%1）").arg(err));
     m_harnessDetailTable->setRowCount(items.size());
     for (int r = 0; r < items.size(); ++r) {
         const CutItem &it = items.at(r);
@@ -2579,8 +3535,8 @@ void CutTaskPage::onHarnessViewSearch()
 void CutTaskPage::onHarnessListClicked(int row, int column)
 {
     Q_UNUSED(column);
-    if (row < 0 || !m_harnessListTable->item(row, 0)) return;
-    const int id = m_harnessListTable->item(row, 0)->data(Qt::UserRole).toInt();
+    if (row < 0 || !m_batchTable || !m_batchTable->item(row, 0)) return;
+    const int id = m_batchTable->item(row, 0)->data(Qt::UserRole).toInt();
     if (id <= 0 || id == m_selectedHarnessId) return;
     m_selectedHarnessId = id;
     refreshHarnessDetail();
@@ -2682,6 +3638,8 @@ void CutTaskPage::refreshHistoryPlanList()
 void CutTaskPage::refreshHistoryDetail()
 {
     if (!m_historyDetailTable) return;
+    // 重填期间 setItem/setData 会触发 cellChanged，必须屏蔽，否则会被当成用户改状态弹窗
+    m_fillingHistoryDetail = true;
     m_historyDetailTable->clear();
     m_historyDetailTable->setRowCount(0);
     const CutPlan *plan = nullptr;
@@ -2693,6 +3651,7 @@ void CutTaskPage::refreshHistoryDetail()
         m_historyDetailTable->setRowCount(1);
         m_historyDetailTable->setItem(0, 0,
             centeredItem(QStringLiteral("请先在左侧选中一个历史计划")));
+        m_fillingHistoryDetail = false;
         return;
     }
 
@@ -2735,17 +3694,38 @@ void CutTaskPage::refreshHistoryDetail()
         }
     }
     setCenteredHeaders(m_historyDetailTable, headers);
+    const bool hasTasks = !tasks.isEmpty();
+    // 只有派工任务视图允许改状态；未派工显示的是线束明细，保持只读
+    m_historyDetailTable->setEditTriggers(hasTasks
+        ? (QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed)
+        : QAbstractItemView::NoEditTriggers);
     m_historyDetailTable->setRowCount(rows.size());
     for (int r = 0; r < rows.size(); ++r) {
         const QStringList &row = rows.at(r);
-        for (int c = 0; c < row.size() && c < headers.size(); ++c)
-            m_historyDetailTable->setItem(r, c, centeredItem(row.at(c)));
+        for (int c = 0; c < row.size() && c < headers.size(); ++c) {
+            QTableWidgetItem *cell = centeredItem(row.at(c));
+            cell->setFlags(cell->flags() & ~Qt::ItemIsEditable);
+            m_historyDetailTable->setItem(r, c, cell);
+        }
+        if (hasTasks) {
+            const CutTask &t = tasks.at(r);
+            if (QTableWidgetItem *idCell = m_historyDetailTable->item(r, 0))
+                idCell->setData(Qt::UserRole + 1, t.id);
+            const QString state = row.value(10);
+            if (t.id > 0 && (state == QStringLiteral("待生产")
+                             || state == QStringLiteral("进行中")
+                             || state == QStringLiteral("已完成"))) {
+                if (QTableWidgetItem *st = m_historyDetailTable->item(r, 10))
+                    st->setFlags(st->flags() | Qt::ItemIsEditable);
+            }
+        }
         m_historyDetailTable->setRowHeight(r, 40);
     }
     QHeaderView *hh = m_historyDetailTable->horizontalHeader();
     hh->setMinimumSectionSize(50);
     for (int c = 0; c < headers.size(); ++c)
         hh->setSectionResizeMode(c, QHeaderView::Stretch);
+    m_fillingHistoryDetail = false;
 }
 
 void CutTaskPage::onHistorySearch()
@@ -2761,5 +3741,71 @@ void CutTaskPage::onHistoryPlanClicked(int row, int column)
     const int id = m_historyPlanTable->item(row, 0)->data(Qt::UserRole).toInt();
     if (id <= 0 || id == m_selectedHistoryPlanId) return;
     m_selectedHistoryPlanId = id;
+    refreshHistoryDetail();
+}
+
+// 历史计划里的派工任务：双击状态列，行为与「任务与派工」页一致
+// （已完成可直接标记；已完成的也可回退为待生产，完成数量清零）
+void CutTaskPage::onHistoryTaskStatusChanged(int row, int column)
+{
+    if (m_fillingHistoryDetail) return;   // 刷新表格时的程序化改动，不是用户操作
+    if (column != 10 || row < 0 || row >= m_historyDetailTable->rowCount()) return;
+    QTableWidgetItem *idCell = m_historyDetailTable->item(row, 0);
+    QTableWidgetItem *stateCell = m_historyDetailTable->item(row, column);
+    if (!idCell || !stateCell) return;
+    const int taskId = idCell->data(Qt::UserRole + 1).toInt();
+    if (taskId <= 0) return;   // 未派工（线束明细）行不允许改
+
+    const QString newState = stateCell->text().trimmed();
+    if (newState == QStringLiteral("待生产")) {
+        if (!m_ruleEditable) {
+            NdMessageBox::information(this, QStringLiteral("回退待生产"),
+                QStringLiteral("请先登录，再把任务回退为待生产。"));
+            refreshHistoryDetail();
+            return;
+        }
+        if (!NdMessageBox::question(this, QStringLiteral("回退待生产"),
+                QStringLiteral("确定把该任务从「进行中/已完成」回退为「待生产」吗？\n完成数量将清零，机台端需刷新后重新开工。"))) {
+            refreshHistoryDetail();
+            return;
+        }
+        QString err;
+        if (!DatabaseManager::instance().cutReopenTask(taskId, &err)) {
+            NdMessageBox::information(this, QStringLiteral("回退失败"),
+                err.isEmpty() ? QStringLiteral("回退待生产失败，只有进行中或已完成任务可以回退。") : err);
+            refreshHistoryDetail();
+            return;
+        }
+        refreshHistoryPlanList();
+        refreshHistoryDetail();
+        return;
+    }
+    if (newState != QStringLiteral("已完成")) {
+        refreshHistoryDetail();   // 其它值按数据库原值恢复
+        return;
+    }
+    if (!m_ruleEditable) {
+        NdMessageBox::information(this, QStringLiteral("状态修订"),
+            QStringLiteral("请先登录，再进行状态修订。"));
+        refreshHistoryDetail();
+        return;
+    }
+    if (!NdMessageBox::question(this, QStringLiteral("状态修订"),
+            QStringLiteral("历史计划中，下线机操作员可能只点了「开始」而没有点「已完成」，任务会停留在「进行中」。\n"
+                           "这里仅作管理人员的状态修订：确定把该任务修订为「已完成」吗？"))) {
+        refreshHistoryDetail();
+        return;
+    }
+    QTableWidgetItem *qtyCell = m_historyDetailTable->item(row, 8);   // 数量列
+    int qty = qtyCell ? qtyCell->text().toInt() : 1;
+    if (qty <= 0) qty = 1;
+    QString err;
+    if (!DatabaseManager::instance().cutFinishTask(taskId, qty, m_currentUser, &err)) {
+        NdMessageBox::information(this, QStringLiteral("操作失败"),
+            err.isEmpty() ? QStringLiteral("标记任务完成失败。") : err);
+        refreshHistoryDetail();
+        return;
+    }
+    refreshHistoryPlanList();
     refreshHistoryDetail();
 }

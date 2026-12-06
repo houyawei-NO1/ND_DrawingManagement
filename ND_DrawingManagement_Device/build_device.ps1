@@ -42,8 +42,11 @@ Write-Host "Base version: $baseVer"
 Write-Host "Icon: $icon"
 
 # 中文包名与 PC 端上传校验共用同一条规则：<yyyyMMdd>-x86.exe 结尾
+# 文件名用 Unicode 码点拼接：PowerShell 5.1 按 ANSI 读 UTF-8 脚本时中文字面量会乱码，
+# 导致 Aut2Exe 退出 0 但输出文件名错误（表现为「output missing」）。
 $arch = 'x86'
-$out = Join-Path $deviceDir ("下线机设备{0}-{1}.exe" -f $baseVer, $arch)
+$cnPrefix = -join ([char]0x4E0B, [char]0x7EBF, [char]0x673A, [char]0x8BBE, [char]0x5907)
+$out = Join-Path $deviceDir ("{0}{1}-{2}.exe" -f $cnPrefix, $baseVer, $arch)
 if (Test-Path -LiteralPath $out) {
     Remove-Item -LiteralPath $out -Force
 }
@@ -57,11 +60,23 @@ if (-not (Test-Path -LiteralPath $aut2Temp)) {
     Write-Host "Created Aut2Exe temp dir: $aut2Temp"
 }
 
-$argLine = '/in "{0}" /out "{1}" /icon "{2}" /nopack' -f $source, $out, $icon
-$proc = Start-Process -FilePath $aut2exeX86 -ArgumentList $argLine -Wait -PassThru
-Start-Sleep -Milliseconds 500
-if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $out)) {
-    throw "Compile $arch failed (exit $($proc.ExitCode), output missing)"
+# 用 & 直接调用而非 Start-Process -ArgumentList：中文输出路径经 ArgumentList 拼接后
+# 引号会被错误拆分，Aut2Exe 退出 0 却不写文件。直接调用能正确传递 Unicode 路径。
+# Aut2Exe 是 GUI 子系统程序，& 调用后 $LASTEXITCODE 可能为空/不可靠；
+# 以输出文件是否真实落盘为准（脚本原有注释里说的异步落盘也靠这里的等待兜底）。
+& $aut2exeX86 /in $source /out $out /icon $icon /nopack
+# Aut2Exe 异步落盘：轮询最多 15 秒等文件出现且大小稳定
+for ($i = 0; $i -lt 30; $i++) {
+    if (Test-Path -LiteralPath $out) {
+        $s1 = (Get-Item -LiteralPath $out).Length
+        Start-Sleep -Milliseconds 200
+        $s2 = (Get-Item -LiteralPath $out).Length
+        if ($s1 -gt 0 -and $s1 -eq $s2) { break }
+    }
+    Start-Sleep -Milliseconds 300
+}
+if (-not (Test-Path -LiteralPath $out)) {
+    throw "Compile $arch failed: output file missing"
 }
 
 $fi = Get-Item -LiteralPath $out

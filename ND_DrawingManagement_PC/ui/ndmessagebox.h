@@ -22,6 +22,9 @@ public:
     // blueOk=true 时“确定”按钮用蓝色（用于清理缓存等“执行动作”类确认）
     static bool question(QWidget *parent, const QString &title, const QString &text,
                          bool blueOk = false);
+    // 关键数据确认专用：切换应用或点击遮罩不会关闭弹窗，只能点「确定 / 取消」
+    static bool questionSticky(QWidget *parent, const QString &title, const QString &text,
+                               bool blueOk = false);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -29,13 +32,14 @@ protected:
 
 private:
     NdMessageBox(QWidget *parent, Kind kind, const QString &title, const QString &text,
-                 bool blueOk = false, int width = 420);
+                 bool blueOk = false, int width = 420, bool sticky = false);
     static bool run(QWidget *parent, Kind kind, const QString &title, const QString &text,
-                    bool blueOk = false, int width = 420);
+                    bool blueOk = false, int width = 420, bool sticky = false);
     void finish(bool ok);
 
     QEventLoop *m_loop = nullptr;
     bool m_ok = false;
+    bool m_sticky = false;
 };
 
 #endif // NDMESSAGEBOX_H

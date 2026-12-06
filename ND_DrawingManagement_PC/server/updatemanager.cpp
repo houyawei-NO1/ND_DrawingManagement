@@ -216,7 +216,29 @@ UpdateInfo infoFromJson(const QJsonObject &o)
     info.uploadedAt = o.value(QStringLiteral("uploaded_at")).toString();
     info.changeLog = o.value(QStringLiteral("changelog")).toString();
     info.webChangeLog = o.value(QStringLiteral("changelog_web")).toString();
+    info.history = o.value(QStringLiteral("history")).toArray();
     return info;
+}
+
+// 把当前版本归档成一条历史记录；老元数据没有 history 时也能补出首条
+QJsonObject historyEntry(const UpdateInfo &info)
+{
+    QJsonObject e;
+    e[QStringLiteral("version")] = info.version;
+    e[QStringLiteral("build_stamp")] = info.buildStamp;
+    e[QStringLiteral("file")] = info.fileName;
+    e[QStringLiteral("size")] = info.size;
+    e[QStringLiteral("uploaded_at")] = info.uploadedAt;
+    e[QStringLiteral("changelog")] = info.changeLog;
+    e[QStringLiteral("changelog_web")] = info.webChangeLog;
+    return e;
+}
+
+bool sameHistoryEntry(const QJsonObject &a, const QJsonObject &b)
+{
+    return a.value(QStringLiteral("version")) == b.value(QStringLiteral("version"))
+        && a.value(QStringLiteral("build_stamp")) == b.value(QStringLiteral("build_stamp"))
+        && a.value(QStringLiteral("uploaded_at")) == b.value(QStringLiteral("uploaded_at"));
 }
 } // namespace
 
@@ -357,6 +379,18 @@ bool UpdateManager::writeLocalMeta(const QString &fileName, const QString &versi
     QString finalWeb = webChangeLog.trimmed();
     if (finalWeb.isEmpty())
         finalWeb = prev.webChangeLog;
+    // 把被替换的旧版本归档进 history；老元数据没有 history 时自动补出第一条。
+    QJsonArray history = prev.history;
+    if (!prev.version.isEmpty() && !prev.uploadedAt.isEmpty()) {
+        const QJsonObject oldEntry = historyEntry(prev);
+        bool exists = false;
+        for (const QJsonValue &v : history) {
+            if (sameHistoryEntry(v.toObject(), oldEntry)) { exists = true; break; }
+        }
+        if (!exists) history.prepend(oldEntry);
+    }
+    while (history.size() > 100)
+        history.removeLast();
     QJsonObject o;
     o[QStringLiteral("version")] = version;
     o[QStringLiteral("build_stamp")] = stamp;
@@ -370,6 +404,7 @@ bool UpdateManager::writeLocalMeta(const QString &fileName, const QString &versi
     // PC 与网页端共用安装包，但更新日志分开写：changelog=PC，changelog_web=网页
     if (kind == PackageKind::Pc)
         o[QStringLiteral("changelog_web")] = finalWeb;
+    o[QStringLiteral("history")] = history;
     QFile f(metaFilePath(kind, arch));
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         if (err) *err = QStringLiteral("无法写入版本信息文件");

@@ -144,6 +144,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QWidget(parent)
     }
     // 日志记录的是所有账号（含客户端）的操作，客户端也应该能看到，按只读方式展示
     buildOpLogTab();
+    buildPrintLogTab();      // 标签打印记录，紧跟用户日志之后
     buildVersionTab();       // 服务器和客户端都显示版本管理
 
     root->addWidget(m_tabs);
@@ -683,8 +684,8 @@ void SettingsDialog::buildOpLogTab()
 
     QHBoxLayout *top = new QHBoxLayout();
     QLabel *tip = new QLabel(server
-        ? QStringLiteral("近一周内（最多显示最近 500 条）所有账号（含客户端）的操作；「查看」可看修改前后明细。")
-        : QStringLiteral("近一周内（最多显示最近 500 条）所有账号的操作记录，日志保存在服务器主机，客户端只读查看；"
+        ? QStringLiteral("默认显示近一周最近 1000 条；输入关键字可搜索全部日志（「查看」可看修改前后明细）。")
+        : QStringLiteral("默认显示近一周最近 1000 条；输入关键字可搜索服务器上的全部日志，客户端只读查看；"
                          "删除与清空请在服务器主机上操作。连不上服务器时列表为空，可点「刷新」重试。"), page);
     tip->setObjectName(QStringLiteral("previewInfo"));
     tip->setWordWrap(true);
@@ -707,6 +708,23 @@ void SettingsDialog::buildOpLogTab()
     }
     lay->addLayout(top);
 
+    QHBoxLayout *searchBar = new QHBoxLayout();
+    m_edtOpLogSearch = new QLineEdit(page);
+    m_edtOpLogSearch->setPlaceholderText(QStringLiteral(
+        "搜索：任务号 / 型号 / 用户名 / 操作 / 修改内容，空格分隔多个词"));
+    m_edtOpLogSearch->setClearButtonEnabled(true);
+    // 防抖：输入关键字后查数据库全表，不能每敲一个字就查一次
+    m_opLogSearchTimer = new QTimer(this);
+    m_opLogSearchTimer->setSingleShot(true);
+    m_opLogSearchTimer->setInterval(350);
+    connect(m_edtOpLogSearch, &QLineEdit::textChanged, this, [this] { m_opLogSearchTimer->start(); });
+    connect(m_opLogSearchTimer, &QTimer::timeout, this, &SettingsDialog::onOpLogSearchDebounced);
+    searchBar->addWidget(m_edtOpLogSearch, 1);
+    m_lblOpLogCount = new QLabel(page);
+    m_lblOpLogCount->setObjectName(QStringLiteral("previewInfo"));
+    searchBar->addWidget(m_lblOpLogCount);
+    lay->addLayout(searchBar);
+
     m_opLogTable = new QTableWidget(0, 7, page);
     m_opLogTable->setObjectName(QStringLiteral("productTable"));
     m_opLogTable->setHorizontalHeaderLabels({QStringLiteral("时间"), QStringLiteral("型号"),
@@ -714,13 +732,18 @@ void SettingsDialog::buildOpLogTab()
                                               QStringLiteral("操作"), QStringLiteral("查看"),
                                               QStringLiteral("删除")});
     QHeaderView *hh = m_opLogTable->horizontalHeader();
-    hh->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    // 时间/用户名/操作用固定宽度：ResizeToContents 在搜索隐藏行后会重新算列宽，
+    // 把时间列压到只显示「202...」。型号/名称两列继续 Stretch 填满剩余空间。
+    hh->setSectionResizeMode(0, QHeaderView::Interactive);
     hh->setSectionResizeMode(1, QHeaderView::Stretch);
     hh->setSectionResizeMode(2, QHeaderView::Stretch);
-    hh->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    hh->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+    hh->setSectionResizeMode(3, QHeaderView::Interactive);
+    hh->setSectionResizeMode(4, QHeaderView::Interactive);
     hh->setSectionResizeMode(5, QHeaderView::Fixed);
     hh->setSectionResizeMode(6, QHeaderView::Fixed);
+    m_opLogTable->setColumnWidth(0, 160);
+    m_opLogTable->setColumnWidth(3, 90);
+    m_opLogTable->setColumnWidth(4, 90);
     m_opLogTable->setColumnWidth(5, 76);
     m_opLogTable->setColumnWidth(6, 76);
     m_opLogTable->verticalHeader()->setVisible(false);
@@ -744,15 +767,19 @@ void SettingsDialog::refreshOpLogTable()
     // 客户端离线时不要发起同步 HTTP 请求，直接显示空表，点「刷新」可重探服务器
     if (!DatabaseManager::isServer() && !RemoteApiClient::instance().reachable()) {
         m_opLogTable->setRowCount(0);
+        onOpLogSearch();
         return;
     }
-    const QDateTime since = QDateTime::currentDateTime().addDays(-7);
+    const QString kw = m_edtOpLogSearch ? m_edtOpLogSearch->text().trimmed() : QString();
+    // 有关键字：查全表、不限条数；无关键字：近一周、最多 1000 条
+    const QDateTime since = kw.isEmpty() ? QDateTime::currentDateTime().addDays(-7) : QDateTime();
+    const int limit = kw.isEmpty() ? 1000 : -1;
     QList<OpLog> logs;
     if (DatabaseManager::isServer()) {
-        logs = DatabaseManager::instance().opLogs(since);
+        logs = DatabaseManager::instance().opLogs(since, kw, limit);
     } else {
         QApplication::setOverrideCursor(Qt::WaitCursor);
-        logs = DatabaseManager::instance().opLogs(since);
+        logs = DatabaseManager::instance().opLogs(since, kw, limit);
         QApplication::restoreOverrideCursor();
     }
     // 批量填充：暂时关闭重绘与信号，避免逐行 setItem / setCellWidget 反复触发布局重算
@@ -767,11 +794,15 @@ void SettingsDialog::refreshOpLogTable()
             m_opLogTable->setItem(i, c, it);
         };
         const QString displayName = opLogDisplayName(l);
-        put(0, l.createdAt.toString(QStringLiteral("yyyy-MM-dd hh:mm:ss")));
+        const QString timeText = l.createdAt.toString(QStringLiteral("yyyy-MM-dd hh:mm:ss"));
+        put(0, timeText);
         put(1, l.model);
         put(2, displayName);
         put(3, l.oper);
         put(4, l.action);
+        // 搜索文本含时间/型号/名称/用户名/操作/详情原文（任务号、修改前后值都在 detail 里）
+        m_opLogTable->item(i, 0)->setData(Qt::UserRole,
+            QStringList{timeText, l.model, displayName, l.oper, l.action, l.detail}.join(QLatin1Char(' ')));
 
         QPushButton *btnView = new QPushButton(QStringLiteral("查看"), m_opLogTable);
         btnView->setObjectName(QStringLiteral("btnEntry")); // 绿色
@@ -794,6 +825,41 @@ void SettingsDialog::refreshOpLogTable()
         }
     }
     m_opLogTable->setUpdatesEnabled(true);
+    onOpLogSearch(); // 刷新后沿用当前关键字，设置匹配条数
+}
+
+void SettingsDialog::onOpLogSearch()
+{
+    if (!m_opLogTable) return;
+    const QString kw = m_edtOpLogSearch ? m_edtOpLogSearch->text().trimmed() : QString();
+    const QStringList words = kw.isEmpty()
+        ? QStringList()
+        : kw.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+    int matched = 0;
+    for (int r = 0; r < m_opLogTable->rowCount(); ++r) {
+        bool hit = words.isEmpty();
+        if (!hit) {
+            const QString text = m_opLogTable->item(r, 0) ?
+                m_opLogTable->item(r, 0)->data(Qt::UserRole).toString() : QString();
+            for (const QString &w : words) {
+                if (!text.contains(w, Qt::CaseInsensitive)) { hit = false; break; }
+                hit = true;
+            }
+        }
+        if (hit) ++matched;
+        m_opLogTable->setRowHidden(r, !hit);
+    }
+    if (m_lblOpLogCount) {
+        // 关键字模式下表格已由数据库按关键字查全表填充，这里显示的是全表匹配数
+        m_lblOpLogCount->setText(words.isEmpty()
+            ? QStringLiteral("近一周共 %1 条").arg(m_opLogTable->rowCount())
+            : QStringLiteral("全表匹配 %1 条").arg(matched));
+    }
+}
+
+void SettingsDialog::onOpLogSearchDebounced()
+{
+    refreshOpLogTable(); // 关键字模式下走数据库全表查询
 }
 
 void SettingsDialog::onViewOpLog()
@@ -861,6 +927,117 @@ void SettingsDialog::onClearOpLogs()
         return;
     DatabaseManager::instance().clearOpLogs();
     refreshOpLogTable();
+}
+
+// ==================== 标签打印记录 ====================
+void SettingsDialog::buildPrintLogTab()
+{
+    QWidget *page = new QWidget(this);
+    QVBoxLayout *lay = new QVBoxLayout(page);
+    lay->setContentsMargins(16, 14, 16, 14);
+    lay->setSpacing(10);
+
+    QLabel *tip = new QLabel(QStringLiteral(
+        "设备每次打印标签都会记录（含任务号、机台、操作员、标签数量）；输入关键字可查全部记录。"), page);
+    tip->setObjectName(QStringLiteral("previewInfo"));
+    tip->setWordWrap(true);
+    lay->addWidget(tip);
+
+    QHBoxLayout *searchBar = new QHBoxLayout();
+    m_edtPrintLogSearch = new QLineEdit(page);
+    m_edtPrintLogSearch->setPlaceholderText(QStringLiteral(
+        "搜索：任务号 / 型号 / 机台 / 操作员 / 标签张数，空格分隔多个词"));
+    m_edtPrintLogSearch->setClearButtonEnabled(true);
+    m_printLogSearchTimer = new QTimer(this);
+    m_printLogSearchTimer->setSingleShot(true);
+    m_printLogSearchTimer->setInterval(350);
+    connect(m_edtPrintLogSearch, &QLineEdit::textChanged, this,
+            [this] { m_printLogSearchTimer->start(); });
+    connect(m_printLogSearchTimer, &QTimer::timeout, this, &SettingsDialog::onPrintLogSearchDebounced);
+    searchBar->addWidget(m_edtPrintLogSearch, 1);
+    QPushButton *btnRefresh = new QPushButton(QStringLiteral("刷新"), page);
+    btnRefresh->setObjectName(QStringLiteral("btnGhost"));
+    btnRefresh->setCursor(Qt::PointingHandCursor);
+    connect(btnRefresh, &QPushButton::clicked, this, &SettingsDialog::refreshPrintLogTable);
+    searchBar->addWidget(btnRefresh);
+    m_lblPrintLogCount = new QLabel(page);
+    m_lblPrintLogCount->setObjectName(QStringLiteral("previewInfo"));
+    searchBar->addWidget(m_lblPrintLogCount);
+    lay->addLayout(searchBar);
+
+    m_printLogTable = new QTableWidget(0, 7, page);
+    m_printLogTable->setObjectName(QStringLiteral("productTable"));
+    m_printLogTable->setHorizontalHeaderLabels({QStringLiteral("时间"), QStringLiteral("任务号"),
+        QStringLiteral("型号"), QStringLiteral("机台"), QStringLiteral("操作员"),
+        QStringLiteral("标签"), QStringLiteral("结果")});
+    QHeaderView *hh = m_printLogTable->horizontalHeader();
+    hh->setSectionResizeMode(0, QHeaderView::Interactive);
+    hh->setSectionResizeMode(1, QHeaderView::Interactive);
+    hh->setSectionResizeMode(2, QHeaderView::Stretch);
+    hh->setSectionResizeMode(3, QHeaderView::Interactive);
+    hh->setSectionResizeMode(4, QHeaderView::Interactive);
+    hh->setSectionResizeMode(5, QHeaderView::Interactive);
+    hh->setSectionResizeMode(6, QHeaderView::Fixed);
+    m_printLogTable->setColumnWidth(0, 160);
+    m_printLogTable->setColumnWidth(1, 140);
+    m_printLogTable->setColumnWidth(3, 90);
+    m_printLogTable->setColumnWidth(4, 110);
+    m_printLogTable->setColumnWidth(5, 100);
+    m_printLogTable->setColumnWidth(6, 76);
+    m_printLogTable->verticalHeader()->setVisible(false);
+    m_printLogTable->verticalHeader()->setDefaultSectionSize(34);
+    m_printLogTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    lay->addWidget(m_printLogTable, 1);
+
+    m_tabs->addTab(page, QStringLiteral("打印记录"));
+    connect(m_tabs, &QTabWidget::currentChanged, this, [this](int idx) {
+        if (m_tabs->tabText(idx) == QStringLiteral("打印记录"))
+            QTimer::singleShot(0, this, [this] { refreshPrintLogTable(); });
+    });
+}
+
+void SettingsDialog::refreshPrintLogTable()
+{
+    if (!m_printLogTable) return;
+    if (!DatabaseManager::isServer() && !RemoteApiClient::instance().reachable()) {
+        m_printLogTable->setRowCount(0);
+        if (m_lblPrintLogCount) m_lblPrintLogCount->setText(QStringLiteral("共 0 条"));
+        return;
+    }
+    const QString kw = m_edtPrintLogSearch ? m_edtPrintLogSearch->text().trimmed() : QString();
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const QList<CutPrintLog> logs = DatabaseManager::instance().cutPrintLogs(kw, kw.isEmpty() ? 1000 : -1);
+    QApplication::restoreOverrideCursor();
+
+    m_printLogTable->setUpdatesEnabled(false);
+    QSignalBlocker blocker(m_printLogTable);
+    m_printLogTable->setRowCount(logs.size());
+    for (int i = 0; i < logs.size(); ++i) {
+        const CutPrintLog &p = logs.at(i);
+        auto put = [&](int c, const QString &s) {
+            auto *it = new QTableWidgetItem(s);
+            it->setTextAlignment(Qt::AlignCenter);
+            m_printLogTable->setItem(i, c, it);
+        };
+        put(0, QDateTime::fromString(p.createdAt, Qt::ISODate).toString(QStringLiteral("yyyy-MM-dd hh:mm:ss")));
+        put(1, p.taskNo.isEmpty() ? QString::number(p.taskId) : p.taskNo);
+        put(2, p.model);
+        put(3, p.machineName.isEmpty() ? QString::number(p.machineId) : p.machineName);
+        put(4, p.operatorName);
+        put(5, p.labelNo);
+        put(6, p.result);
+    }
+    m_printLogTable->setUpdatesEnabled(true);
+    if (m_lblPrintLogCount) {
+        m_lblPrintLogCount->setText(kw.isEmpty()
+            ? QStringLiteral("共 %1 条").arg(logs.size())
+            : QStringLiteral("匹配 %1 条").arg(logs.size()));
+    }
+}
+
+void SettingsDialog::onPrintLogSearchDebounced()
+{
+    refreshPrintLogTable();
 }
 
 // ==================== 账号管理 ====================
@@ -1182,7 +1359,7 @@ void SettingsDialog::buildRoleTab()
     QHBoxLayout *addr = new QHBoxLayout();
     addr->addWidget(new QLabel(QStringLiteral("服务器地址："), page));
     m_edtRoleHost = new QLineEdit(page);
-    m_edtRoleHost->setPlaceholderText(QStringLiteral("客户端填写服务器 IP，默认 192.168.1.16"));
+    m_edtRoleHost->setPlaceholderText(QStringLiteral("客户端填写服务器 IP，默认 192.168.1.233"));
     m_edtRoleHost->setText(DatabaseManager::serverHost());
     addr->addWidget(m_edtRoleHost, 1);
     addr->addWidget(new QLabel(QStringLiteral("端口："), page));

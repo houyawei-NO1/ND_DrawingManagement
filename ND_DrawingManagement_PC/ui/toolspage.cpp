@@ -659,7 +659,7 @@ QWidget *ToolsPage::buildAboutPage()
     m_chkDailyNotify = new NdCheckBox(QStringLiteral("数据录入通知"), card);
     m_chkDailyNotify->setStyleSheet(ctrlQss);
     m_chkDailyNotify->setCursor(Qt::PointingHandCursor);
-    m_chkDailyNotify->setChecked(cfg.value(AutoStart::notifyEnabledKey(), true).toBool());
+    m_chkDailyNotify->setChecked(cfg.value(AutoStart::notifyEnabledKey(), false).toBool());
 
     m_edtNotifyTime = new QTimeEdit(card);
     m_edtNotifyTime->setDisplayFormat(QStringLiteral("HH:mm"));
@@ -682,7 +682,7 @@ QWidget *ToolsPage::buildAboutPage()
     m_chkUpdateNotify = new NdCheckBox(QStringLiteral("更新通知"), card);
     m_chkUpdateNotify->setStyleSheet(ctrlQss);
     m_chkUpdateNotify->setCursor(Qt::PointingHandCursor);
-    m_chkUpdateNotify->setChecked(cfg.value(AutoStart::updateEnabledKey(), true).toBool());
+    m_chkUpdateNotify->setChecked(cfg.value(AutoStart::updateEnabledKey(), false).toBool());
 
     m_edtUpdateTime = new QTimeEdit(card);
     m_edtUpdateTime->setDisplayFormat(QStringLiteral("HH:mm"));

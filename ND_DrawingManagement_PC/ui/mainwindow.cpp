@@ -50,6 +50,9 @@
 #include <QStackedWidget>
 #include <QPdfDocument>
 #include <QPdfView>
+#include <QPrinter>
+#include <QPrintDialog>
+#include <QPainter>
 #include <QMouseEvent>
 #include <QShowEvent>
 #include <QInputDialog>
@@ -81,6 +84,7 @@
 #include <QPointer>
 #include <QImage>
 #include <QDateTime>
+#include <QDate>
 #include <QCheckBox>
 #include <QShortcut>
 #include <QKeySequence>
@@ -91,6 +95,18 @@ namespace {
 const char *kBgDark = "#22293C";
 const char *kBgPanel = "#2B3046";
 const char *kGreen = "#43CF7C";
+
+// 自动更新通知只比较版本日期：同日重编译不打扰，服务器旧包也不能误报为新版本。
+bool isNewerVersionDate(const QString &remote, const QString &local)
+{
+    if (remote.isEmpty() || local.isEmpty()) return false;
+    auto normalize = [](const QString &v) {
+        const QString s = v.trimmed();
+        const QDate d = QDate::fromString(s.left(10), Qt::ISODate);
+        return d.isValid() ? d.toString(Qt::ISODate) : s;
+    };
+    return normalize(remote) > normalize(local);
+}
 }
 
 MainWindow::MainWindow(QWidget *parent) : QWidget(parent)
@@ -166,7 +182,7 @@ MainWindow::MainWindow(QWidget *parent) : QWidget(parent)
     // 管理页「修改」→ 跳转录入页编辑
     connect(m_managePage, &ManagePage::requestEditProduct, this, [this](int pid) {
         m_entryPage->loadProduct(pid);
-        navigateToPage(1, false);
+        navigateToPage(1, false, false);
     });
 
     QVBoxLayout *root = new QVBoxLayout(this);
@@ -538,7 +554,7 @@ void MainWindow::onSubMenuClicked(int page)
 
 // 统一页跳转：需要登录的页只有 1录入/2管理/5模具端子管理/6下线任务。
 // 免登录：3设置（改本机配置，避免旧 IP 死锁）、4工具（只读查询）、7模具端子查询。
-void MainWindow::navigateToPage(int pageIndex, bool checkLogin)
+void MainWindow::navigateToPage(int pageIndex, bool checkLogin, bool resetEntryForm)
 {
     const bool needLogin = (pageIndex == 1 || pageIndex == 2 ||
                             pageIndex == 5 || pageIndex == 6);
@@ -560,7 +576,7 @@ void MainWindow::navigateToPage(int pageIndex, bool checkLogin)
     }
 
     // 进入页面前的准备动作
-    if (pageIndex == 1) m_entryPage->resetForm();
+    if (pageIndex == 1 && resetEntryForm) m_entryPage->resetForm(); // 编辑入口已 loadProduct，跳页时不能再清空
     if (pageIndex == 2) m_managePage->refresh();
     if (pageIndex == 4) m_toolsPage->onPageShown();
     if (pageIndex == 5) m_moldPage->onPageShown();
@@ -638,7 +654,7 @@ static QString lanIpAddress()
             && !a.isInSubnet(QHostAddress(QStringLiteral("169.254.0.0")), 16))
             return a.toString();
     }
-    return QStringLiteral("192.168.1.16");
+    return QStringLiteral("192.168.1.233");
 }
 
 void MainWindow::updateServerInfo()
@@ -649,10 +665,13 @@ void MainWindow::updateServerInfo()
     const QString ip = server ? lanIpAddress() : DatabaseManager::serverHost();
     const int port = server ? m_serverPort : DatabaseManager::serverPort();
     m_accessUrl = QStringLiteral("http://%1:%2").arg(ip).arg(port);
-    // 三行统一「三字标签 + 全角空格 + 值」，右半列起始位置对齐
-    m_serverInfo->setText(QStringLiteral("%1　%2:%3")
-                              .arg(server ? QStringLiteral("服务器") : QStringLiteral("客户端"),
-                                   ip, QString::number(port)));
+    const QString label = server ? QStringLiteral("服务器") : QStringLiteral("客户端");
+    // 已登录时不再显示局域网 IP（用户名已在左上角，右下角只保留角色 + 端口）
+    if (!m_currentUser.isEmpty()) {
+        m_serverInfo->setText(QStringLiteral("%1　端口%2").arg(label).arg(QString::number(port)));
+    } else {
+        m_serverInfo->setText(QStringLiteral("%1　%2:%3").arg(label, ip, QString::number(port)));
+    }
     m_serverInfo->setToolTip(QStringLiteral("点击打开网页：%1").arg(m_accessUrl));
     if (m_versionLabel)
         m_versionLabel->setText(QStringLiteral("版本号　%1")
@@ -667,10 +686,17 @@ void MainWindow::refreshSyncStatus()
     // 客户端不跑同步服务：状态栏显示与服务器主机的连通情况
     if (!DatabaseManager::isServer()) {
         const bool ok = RemoteApiClient::instance().reachable();
-        m_syncStatusLabel->setText(ok
-            ? QStringLiteral("客户端：已连接服务器主机 %1:%2，图纸与数据库都在服务器上")
-                .arg(DatabaseManager::serverHost()).arg(DatabaseManager::serverPort())
-            : QStringLiteral("客户端：未连接服务器，请确认服务器主机程序已启动、地址与端口正确"));
+        if (ok) {
+            // 已登录（下线机有明确机台名/操作员）→ 不再显示服务器 IP，只显示本机身份
+            if (!m_currentUser.isEmpty()) {
+                m_syncStatusLabel->setText(QStringLiteral("客户端：下线机 %1 已连接").arg(m_currentUser));
+            } else {
+                m_syncStatusLabel->setText(QStringLiteral("客户端：已连接服务器主机 %1:%2")
+                    .arg(DatabaseManager::serverHost()).arg(DatabaseManager::serverPort()));
+            }
+        } else {
+            m_syncStatusLabel->setText(QStringLiteral("客户端：未连接服务器，请确认服务器主机程序已启动、地址与端口正确"));
+        }
         m_syncStatusLabel->setStyleSheet(ok
             ? "background:#1E3B2C;color:#43CF7C;padding:6px 14px;font-size:13px;"
             : "background:#3A2630;color:#E8A0A8;padding:6px 14px;font-size:13px;");
@@ -700,13 +726,17 @@ void MainWindow::refreshSyncStatus()
     } else {
         QStringList parts;
         for (const LanHttpServer::ClientConn &c : cls) {
-            if (c.account.startsWith(QStringLiteral("设备:")))
-                parts.append(QStringLiteral("下线机设备 %1 已连接").arg(c.ip));
-            else if (c.account.isEmpty())
+            // 有设备名/用户名的只显示名称，不写 IP；确实只有 IP 时才显示 IP
+            if (c.account.startsWith(QStringLiteral("设备:"))) {
+                const QString name = c.account.mid(3).trimmed();
+                parts.append(name.isEmpty()
+                    ? QStringLiteral("下线机设备 %1 已连接").arg(c.ip)
+                    : QStringLiteral("下线机 %1 已连接").arg(name));
+            } else if (c.account.isEmpty()) {
                 parts.append(QStringLiteral("客户端 %1 已连接（未登录）").arg(c.ip));
-            else
-                parts.append(QStringLiteral("客户端 %1 已连接，用户 %2 已登录")
-                                 .arg(c.ip, c.account));
+            } else {
+                parts.append(QStringLiteral("客户端 %1 已连接").arg(c.account));
+            }
         }
         m_clientStatusLabel->setText(
             QStringLiteral("客户端连接（%1）：%2").arg(cls.size()).arg(parts.join(QStringLiteral("，"))));
@@ -750,7 +780,7 @@ void MainWindow::buildCategoryTabs()
                              + DatabaseManager::categories();
     for (int i = 0; i < cats.size(); ++i) {
         QPushButton *b = new QPushButton(cats.at(i), bar);
-        b->setObjectName(QStringLiteral("catTab"));
+        b->setObjectName(QStringLiteral("catTab3"));
         b->setCheckable(true);
         b->setCursor(Qt::PointingHandCursor);
         // 点击后不获取键盘焦点，避免文字周围出现白色焦点虚框（与主菜单按钮一致）
@@ -916,12 +946,18 @@ void MainWindow::buildBody()
     QVBoxLayout *rlay = new QVBoxLayout(right);
     rlay->setContentsMargins(8, 0, 0, 0);
     rlay->setSpacing(6);
-    // 图纸类型：预览区只保留这一处展示（下发图 / 会签图 / 待补充）+ 补充信息入口
+    // 图纸类型：预览区只保留这一处展示（下发图 / 会签图 / 待补充）+ 打印 / 补充信息入口
     QHBoxLayout *chipLay = new QHBoxLayout();
     m_dtypeLabel = new QLabel(QStringLiteral("图纸类型：待补充"), right);
     m_dtypeLabel->setObjectName(QStringLiteral("dtypeLabel"));
     chipLay->addWidget(m_dtypeLabel);
     chipLay->addStretch();
+    m_btnPrint = new QPushButton(QStringLiteral("🖨️ 打印"), right);
+    m_btnPrint->setObjectName(QStringLiteral("btnEntry"));
+    m_btnPrint->setCursor(Qt::PointingHandCursor);
+    m_btnPrint->setEnabled(false);
+    m_btnPrint->setToolTip(QStringLiteral("打印当前预览图纸（支持图片 / PDF）"));
+    chipLay->addWidget(m_btnPrint);
     m_btnSupplement = new QPushButton(QStringLiteral("补充信息"), right);
     m_btnSupplement->setObjectName(QStringLiteral("btnEntry"));
     m_btnSupplement->setCursor(Qt::PointingHandCursor);
@@ -1031,6 +1067,7 @@ void MainWindow::buildBody()
     });
 
     connect(m_btnSupplement, &QPushButton::clicked, this, &MainWindow::onSupplementClicked);
+    connect(m_btnPrint, &QPushButton::clicked, this, &MainWindow::onPrintDrawingClicked);
 }
 
 // 预览区双击 → 系统默认程序打开图纸
@@ -1405,8 +1442,9 @@ void MainWindow::reloadTable()
     m_drawings.clear();
     m_moreTitle->hide(); // 无选中行时三栏都保持空白
 
-    // 刷新后无选中行：补充信息按钮禁用，图纸类型回到待补充
+    // 刷新后无选中行：打印 / 补充信息按钮禁用，图纸类型回到待补充
     m_selectedProductId = -1;
+    m_btnPrint->setEnabled(false);
     m_btnSupplement->setEnabled(false);
     m_dtypeLabel->setText(QStringLiteral("图纸类型：待补充"));
 
@@ -1608,7 +1646,117 @@ void MainWindow::onSupplementClicked()
         return;
     }
     m_entryPage->loadProduct(m_selectedProductId);
-    navigateToPage(1, false);
+    navigateToPage(1, false, false);
+}
+
+// 打印当前预览图纸：弹出系统打印对话框，支持 PDF 多页 / 图片自适应
+void MainWindow::onPrintDrawingClicked()
+{
+    if (m_currentPreviewFile.isEmpty()) {
+        NdMessageBox::information(this, QStringLiteral("提示"),
+                                  QStringLiteral("请先选中一张图纸"));
+        return;
+    }
+    QFileInfo fi(m_currentPreviewFile);
+    if (!fi.exists()) {
+        NdMessageBox::warning(this, QStringLiteral("提示"),
+                              QStringLiteral("图纸文件不存在：\n%1").arg(m_currentPreviewFile));
+        return;
+    }
+
+    QPrinter printer(QPrinter::HighResolution);
+    // 默认纸张 A4、自适应、竖排，弹出对话框让用户改
+    printer.setPageSize(QPageSize(QPageSize::A4));
+    printer.setPageMargins(QMarginsF(5, 5, 5, 5), QPageLayout::Millimeter);
+    printer.setPageOrientation(QPageLayout::Portrait);
+    printer.setOutputFormat(QPrinter::NativeFormat);
+    printer.setDocName(fi.fileName());
+
+    QPrintDialog dlg(&printer, this);
+    dlg.setWindowTitle(QStringLiteral("打印图纸 — %1").arg(fi.fileName()));
+    dlg.setPrintRange(QAbstractPrintDialog::AllPages);
+    dlg.setOption(QAbstractPrintDialog::PrintPageRange, false);
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    // QPainter painter(&printer) 构造时已 begin；再 begin 会失败并跳过整个绘制块，
+    // 导致打印任务/导出 PDF 是空白页。这里必须先默认构造，再显式 begin 一次。
+    QPainter painter;
+    if (!painter.begin(&printer)) {
+        NdMessageBox::warning(this, QStringLiteral("打印失败"),
+                              QStringLiteral("无法启动打印机绘图，请检查打印机驱动或输出设置。"));
+        return;
+    }
+    {
+        bool ok = false;
+        const QString suffix = fi.suffix().toLower();
+        if (suffix == QStringLiteral("pdf")) {
+            // PDF：每页渲染到 QPrinter 对应的页面
+            QPdfDocument doc;
+            if (doc.load(m_currentPreviewFile) == QPdfDocument::Error::None) {
+                const int pages = doc.pageCount();
+                for (int i = 0; i < pages; ++i) {
+                    if (i > 0) printer.newPage();
+                    const QSize target = painter.viewport().size();
+                    QImage img = doc.render(i, target);
+                    if (img.isNull()) {
+                        // 大图缩小也渲染试试
+                        const QSizeF ps = doc.pagePointSize(i);
+                        const qreal dpm = printer.resolution() * 25.4 / 72.0; // pt → mm → dpm
+                        QSizeF pix(ps.width() * dpm, ps.height() * dpm);
+                        img = doc.render(i, pix.toSize());
+                    }
+                    if (!img.isNull()) {
+                        // PDF 透明底 → 合成到白纸背景
+                        QImage canvas(img.size(), QImage::Format_RGB32);
+                        canvas.fill(Qt::white);
+                        QPainter cp(&canvas);
+                        cp.drawImage(0, 0, img);
+                        cp.end();
+                        // 按 printer 的 pageRect 自适应缩放
+                        const QRectF prf = printer.pageRect(QPrinter::DevicePixel);
+                        const QRect pr = prf.toRect();
+                        const QPixmap pm = QPixmap::fromImage(canvas);
+                        const QPixmap scaled = pm.scaled(pr.size(), Qt::KeepAspectRatio,
+                                                         Qt::SmoothTransformation);
+                        // 居中
+                        const int x = pr.x() + (pr.width() - scaled.width()) / 2;
+                        const int y = pr.y() + (pr.height() - scaled.height()) / 2;
+                        painter.drawPixmap(x, y, scaled);
+                        ok = true;
+                    }
+                }
+            }
+        } else {
+            // 图片：JPG / PNG / BMP / HEIF 等
+            QImageReader r(m_currentPreviewFile);
+            r.setAutoTransform(true);
+            const QImage img = r.read();
+            if (!img.isNull()) {
+                const QRectF prf = printer.pageRect(QPrinter::DevicePixel);
+                const QRect pr = prf.toRect();
+                QPixmap pm = QPixmap::fromImage(img);
+                // 按纸张方向自动旋转（图片是横版但用户选了竖排等场景）
+                const bool imgWider = pm.width() > pm.height();
+                const bool pageWider = pr.width() > pr.height();
+                if (imgWider != pageWider) {
+                    // 强制旋转 90° 让图纸方向与纸张匹配
+                    QTransform t;
+                    t.rotate(-90);
+                    pm = pm.transformed(t, Qt::SmoothTransformation);
+                }
+                const QPixmap scaled = pm.scaled(pr.size(), Qt::KeepAspectRatio,
+                                                 Qt::SmoothTransformation);
+                const int x = pr.x() + (pr.width() - scaled.width()) / 2;
+                const int y = pr.y() + (pr.height() - scaled.height()) / 2;
+                painter.drawPixmap(x, y, scaled);
+                ok = true;
+            }
+        }
+        painter.end();
+        if (!ok)
+            NdMessageBox::warning(this, QStringLiteral("打印失败"),
+                QStringLiteral("无法渲染文件：\n%1\n\n可能是文件格式不支持或已损坏。").arg(m_currentPreviewFile));
+    }
 }
 
 void MainWindow::showProductDetail(int productId)
@@ -1707,6 +1855,7 @@ void MainWindow::showProductDetail(int productId)
         m_previewLabel->setText(QStringLiteral("暂无图纸"));
         m_previewLabel->setPixmap(QPixmap());
         m_currentPreviewFile.clear();
+        m_btnPrint->setEnabled(false);
         m_previewInfo->setText(QStringLiteral("暂无图纸"));
         return;
     }
@@ -1720,6 +1869,8 @@ void MainWindow::previewDrawing(const Drawing &d)
     m_dtypeLabel->setText(QStringLiteral("图纸类型：%1").arg(
         d.dtype == TypeCountersign ? QStringLiteral("会签图") : QStringLiteral("下发图")));
     m_currentPreviewFile = d.filePath;
+    // 选中实际图纸后才允许打印；文件不存在时仍保持禁用，避免点了只弹错误框。
+    m_btnPrint->setEnabled(QFileInfo::exists(d.filePath));
     if (d.format == QStringLiteral("pdf")) {
         // PDF 内置预览（Qt PDF）；图片原图一并清掉，避免预览框尺寸变化时
         // updatePreviewPixmap() 又把上一张图片贴回图片页
@@ -1877,6 +2028,7 @@ void MainWindow::clearClientCache()
     m_currentPreviewFile.clear();
     m_drawings.clear();
     m_moreDrawings->clear();
+    m_btnPrint->setEnabled(false);
     m_dtypeLabel->setText(QStringLiteral("图纸类型：待补充"));
     m_previewStack->setCurrentWidget(m_previewLabel);
     m_previewPix = QPixmap();
@@ -2138,10 +2290,15 @@ void MainWindow::updateLoginLabel()
 void MainWindow::showEvent(QShowEvent *event)
 {
     QWidget::showEvent(event);
-    m_stack->setCurrentIndex(0); // 首帧也固定落在图纸查询页
-    if (m_initialLoadScheduled)
+    if (m_initialLoadScheduled) {
+        // 从后台恢复 / 托盘唤醒时保持用户当前所在页，只同步导航高亮，
+        // 不再强制回图纸查询页（否则页面与菜单选中态不一致）。
+        syncMenuButtons(m_stack->currentIndex());
         return;
+    }
     m_initialLoadScheduled = true;
+    m_stack->setCurrentIndex(0); // 仅首帧固定落在图纸查询页
+    syncMenuButtons(0);
     // 让 show() 的首帧先进入事件队列，再开始首轮探测/加载
     QTimer::singleShot(0, this, [this] { startInitialLoad(); });
 }
@@ -2232,7 +2389,7 @@ void MainWindow::checkDailyQtyNotify()
     m_lastNotifyCheck = now;
 
     QSettings s;
-    if (!s.value(AutoStart::notifyEnabledKey(), true).toBool())
+    if (!s.value(AutoStart::notifyEnabledKey(), false).toBool())
         return;
     if (!prev.isValid())
         return;
@@ -2308,16 +2465,26 @@ void MainWindow::showUpdateNotify(const UpdateInfo &info)
     }
     DataEntryNotify::Options opt;
     opt.title = QStringLiteral("更新通知");
-    QString log = info.changeLog.trimmed();
-    log.replace(QLatin1Char('\r'), QLatin1Char('\n'));
-    log.replace(QStringLiteral("\n\n"), QStringLiteral("\n"));
-    if (log.size() > 120)
-        log = log.left(120) + QStringLiteral("…");
-    opt.text = log.isEmpty()
+    // 更新通知同时展示 PC 端与网页端更新日志（各截取一段，完整内容在检查更新弹窗里）
+    auto briefLog = [](const QString &src) {
+        QString s = src.trimmed();
+        s.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+        s.replace(QStringLiteral("\n\n"), QStringLiteral("\n"));
+        if (s.size() > 100)
+            s = s.left(100) + QStringLiteral("…");
+        return s;
+    };
+    const QString pcLog = briefLog(info.changeLog);
+    const QString webLog = briefLog(info.webChangeLog);
+    QStringList logs;
+    if (!pcLog.isEmpty()) logs.append(QStringLiteral("PC 端：%1").arg(pcLog));
+    if (!webLog.isEmpty()) logs.append(QStringLiteral("网页端：%1").arg(webLog));
+    const QString logText = logs.join(QStringLiteral("\n"));
+    opt.text = logText.isEmpty()
         ? QStringLiteral("服务器有新版本 %1，是否更新？").arg(info.version)
-        : QStringLiteral("服务器有新版本 %1，是否更新？\n更新内容：%2")
-              .arg(info.version, log);
-    opt.tip = log.isEmpty()
+        : QStringLiteral("服务器有新版本 %1，是否更新？\n更新内容：\n%2")
+              .arg(info.version, logText);
+    opt.tip = logText.isEmpty()
         ? QStringLiteral("点击「确 定」打开更新窗口，可下载并立即安装")
         : QStringLiteral("点击「确 定」查看完整更新日志并下载安装");
     opt.showCancel = true;
@@ -2336,7 +2503,7 @@ void MainWindow::checkUpdateNotify()
     m_lastUpdateCheck = now;
 
     QSettings s;
-    if (!s.value(AutoStart::updateEnabledKey(), true).toBool())
+    if (!s.value(AutoStart::updateEnabledKey(), false).toBool())
         return;
     if (!prev.isValid())
         return;
@@ -2360,7 +2527,10 @@ void MainWindow::checkUpdateNotify()
     const UpdateInfo info = UpdateManager::instance().checkUpdate(&err, PackageKind::Pc);
     if (!err.isEmpty() || !info.available)
         return;
-    if (!UpdateManager::instance().hasUpdate(info))
+    // 自动通知只在服务器版本日期严格晚于本机时提醒：
+    // 同日重编译不打扰，服务器上残留的旧包也不能误报为新版本。
+    // 手动「检查更新」仍用构建戳判断，版本相同也允许「覆盖更新」重装。
+    if (!isNewerVersionDate(info.version, UpdateManager::instance().localVersion()))
         return;
     showUpdateNotify(info);
 }
@@ -2421,6 +2591,21 @@ QTabBar::tab:selected { color:#DCEAFF; background:rgba(45,127,224,.12);
                                        border-bottom:2px solid #3B8CE8; }
 #darkMenuTabs::pane { border:none; border-top:1px solid rgba(255,255,255,.12); background:transparent; }
 #darkMenuTabs QStackedWidget { background:#2B3046; }
+/* 三级/四级菜单：绿色选中（一级、二级仍保持蓝色） */
+#catTab3 { background:transparent; border:none; color:rgba(255,255,255,.62); font-size:16px;
+           padding:10px 22px; border-radius:0px; }
+#catTab3:hover:!checked { color:#7FE8A8; }
+#catTab3:checked { color:#DFFFEA; background:rgba(67,207,124,.16); border-bottom:2px solid #43CF7C; }
+QTabWidget#techInnerTabs QTabBar::tab:hover:!selected { color:#7FE8A8; }
+QTabWidget#techInnerTabs QTabBar::tab:selected { color:#DFFFEA; background:rgba(67,207,124,.14);
+                                                 border-bottom:2px solid #43CF7C; }
+#darkMenuTabsGreen { background:#22293C; border:none; }
+#darkMenuTabsGreen QTabBar { background:#22293C; border:none; }
+#darkMenuTabsGreen QTabBar::tab { background:#22293C; color:#AFC0D8; }
+#darkMenuTabsGreen QTabBar::tab:hover:!selected { color:#7FE8A8; }
+#darkMenuTabsGreen QTabBar::tab:selected { color:#DFFFEA; background:rgba(67,207,124,.16);
+                                           border-bottom:2px solid #43CF7C; }
+#darkMenuTabsGreen::pane { border:none; border-top:1px solid rgba(255,255,255,.12); background:transparent; }
 /* 主界面顶部细线已由共用 #titleLine 提供，这里不再重复描边 */
 #toolBar { background:#2B3046; }
 QLineEdit { background:#22293C; border:1px solid #4A5468;

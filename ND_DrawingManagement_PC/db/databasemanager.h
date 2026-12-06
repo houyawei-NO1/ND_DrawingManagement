@@ -22,6 +22,7 @@ public:
 
     bool init();                       // 打开数据库、建表、播种默认数据
     QString storageRoot() const;       // 图纸文件存储根目录
+    QSqlDatabase database() const;     // 供 HTTP 层直查
     QString dbDirectory() const;       // 数据库文件所在目录（storageRoot/数据库）
 
     // 工作路径配置：保存在 QSettings，默认 E:/HouYawei/0000图纸
@@ -86,6 +87,10 @@ public:
     bool cutDeletePlan(int planId, QString *err = nullptr);
     bool cutSetPlanDispatching(int planId, bool on, QString *err = nullptr);
     bool cutSetPlanQuantity(int planId, int quantity, QString *err = nullptr);
+    // 手动调整派工中计划的任务组（A/B/C/D）；空字符串/非派工中拒绝
+    bool cutSetPlanGroup(int planId, const QString &group, QString *err = nullptr);
+    // 提高任务组优先级：把 from 组派工中计划整体移到上一组 to；to 组仍有派工中计划时拒绝
+    bool cutPromoteTaskGroup(const QString &from, const QString &to, QString *err = nullptr);
     QList<CutItem> cutItems(int batchId, QString *err = nullptr) const;
     // 导入：以批次名（型号）新建批次并写入明细；返回批次 id，失败 -1
     int cutImportBatch(const CutBatch &batch, const QList<CutItem> &items, QString *err = nullptr);
@@ -96,6 +101,9 @@ public:
     QList<CutRule> cutRules(QString *err = nullptr) const;
     bool cutSaveRule(CutRule *r, QString *err = nullptr);   // 新增时写回 id
     bool cutDeleteRule(int id, QString *err = nullptr);
+    // 分隔词配置：竖线分隔，长优先匹配；默认 "改为|换为|改|换"
+    QString cutCodeSeparators() const;
+    bool setCutCodeSeparators(const QString &sep, QString *err = nullptr);
     // 派工：把某批次的明细按 machineId 生成任务（每条明细一条任务）
     bool cutDispatch(int batchId, int machineId, const QList<int> &itemIds,
                      int quantity, QString *err = nullptr);
@@ -103,29 +111,60 @@ public:
     // 返回是否成功；通过 fixedCount/balancedCount 回传分配统计。
     bool cutAutoDispatch(int batchId, int quantity, int *fixedCount, int *balancedCount,
                          QString *err = nullptr);
-    // 智能分配预览：只计算建议机台（规则锁定 + 线径线色归组），不生成任务
+    // 智能分配预览：只计算建议机台（规则锁定 + 线材归组/任务均衡），不生成任务
+    // groupByMaterial=true 同线材（截面+颜色）聚到同一台机，减少换线；=false 逐条挑最闲机台
     bool cutComputeAssignments(int batchId, QList<CutAssign> *out, int *fixedCount,
                                int *balancedCount, QString *err,
                                const QList<CutPlan> &plans = QList<CutPlan>(),
                                const QList<int> &allowedMachineIds = QList<int>(),
-                               const QStringList &enabledFields = CutRule::allFields()) const;
+                               const QStringList &enabledFields = CutRule::allFields(),
+                               bool groupByMaterial = true,
+                               const QSet<int> &onlyPlanIds = QSet<int>()) const;
     bool cutAutoDispatchPreview(int batchId, QList<CutTask> *tasks,
                                 int *fixedCount, int *balancedCount, QString *err = nullptr) const;
-    // 多计划智能分配预览：所有 dispatching=1 的计划明细合并，跨计划负载均衡
+    // 任务组智能分配预览：负载参考全部派工中计划，但只给 taskGroup 指定组的计划生成预览。
+    // group 为空时兼容旧行为：按所有派工中计划分配。
     bool cutPlanDispatchPreview(QList<CutTask> *tasks, int *fixedCount, int *balancedCount,
                                 QString *err = nullptr,
                                 const QList<int> &allowedMachineIds = QList<int>(),
-                                const QStringList &enabledFields = CutRule::allFields()) const;
+                                const QStringList &enabledFields = CutRule::allFields(),
+                                bool groupByMaterial = true,
+                                const QString &group = QString()) const;
     bool cutCommitPlanDispatch(const QList<CutAssign> &assigns, QString *err = nullptr);
+    // 撤回派工：把「待生产」任务（status=1）退回未分配（status=0, machine_id=0）
+    // 进行中/已完成/已作废的任务保留不动。planIds 空则撤回所有派工中计划。
+    int cutRollbackPlanDispatch(const QList<int> &planIds = QList<int>(), QString *err = nullptr);
     // 确认派工：把预览建议（用户可改机台）一次性写成正式任务
     bool cutCommitDispatch(int batchId, const QList<CutAssign> &assigns,
                            int quantity, QString *err = nullptr);
     // 已派工但仍是「待生产」的任务，允许手动改派到另一台机台
     bool cutRetask(int taskId, int machineId, QString *err = nullptr);
-    // 已完成任务回退为待生产（机台端需重新刷新任务）
+    // 进行中/已完成任务回退为待生产（机台端需重新刷新任务）
     bool cutReopenTask(int taskId, QString *err = nullptr);
     QList<CutTask> cutTasks(int batchId, int machineId, const QString &status,
                             QString *err = nullptr, int planId = 0) const;
+    // 工作量统计：时间范围内已完成任务，按机台或操作员汇总
+    QList<CutWorkloadRow> cutWorkload(const QString &startDate, const QString &endDate,
+                                      bool byOperator, QString *err = nullptr) const;
+    // 压接图：绑定线束型号，PDF 存服务器压接图目录
+    QList<CrimpDrawing> cutCrimpDrawings(const QString &model = QString(), QString *err = nullptr) const;
+    int cutSaveCrimpDrawing(const QString &model, const QString &fileName,
+                            const QByteArray &data, QString *err = nullptr);
+    bool cutDeleteCrimpDrawing(int id, QString *err = nullptr);
+    QString crimpDrawingDirectory() const;
+    // 项目资料根目录：{storageRoot}/项目管理
+    QString landingDocDirectory() const;
+    // 项目资料子目录：{landingDocDirectory()}/{项目名称}
+    QString landingDocProjectDir(const QString &projectName) const;
+    // 项目资料文件完整路径：{landingDocProjectDir}/{docType}/{fileName}
+    QString landingDocFullPath(const QString &projectName, const QString &docType,
+                               const QString &fileName) const;
+    // 安全清洗项目名/类型/文件名，去掉路径分隔符和非法字符，用于拼接磁盘目录
+    static QString sanitizePathSegment(const QString &s);
+    // 设备端取任务：只返回「派工中」计划的任务（与任务与派工页口径一致）；
+    // 同一机台同时有 A/B/C/D 组任务时，只返回「字母序最小且仍有未完成
+    // (status<3) 任务」的组；该组全部完成后下一次刷新自动进入下一组。不改设备端。
+    QList<CutTask> cutDeviceTasks(int machineId, QString *err = nullptr) const;
     // 客户端回传：完成/部分完成一条任务，写回完成数量与操作员
     bool cutFinishTask(int taskId, int doneQty, const QString &operatorName,
                        QString *err = nullptr);
@@ -141,6 +180,8 @@ public:
     bool cutLogPrint(int taskId, int machineId, const QString &operatorName,
                      const QString &labelNo, int copies, const QString &result,
                      QString *err = nullptr);
+    // 标签打印记录：keyword 匹配任务号/机台/操作员/标签号，limit<0 不限条数
+    QList<CutPrintLog> cutPrintLogs(const QString &keyword = QString(), int limit = 1000) const;
 
     static QStringList categories();   // 固定 7 大产品分类
 
@@ -222,7 +263,9 @@ public:
     // 连接类事件每天每类只记一条，oper 单独指定，避免写成当前登录账号
     bool addOpLogOncePerDay(const QString &action, const QString &name,
                             const QString &oper, const QString &detail);
-    QList<OpLog> opLogs(const QDateTime &since) const; // 近 N 天的操作，按时间倒序
+    // keyword 非空时查全表（忽略 since），按空格分词后每词都要命中；limit<0 表示不限条数
+    QList<OpLog> opLogs(const QDateTime &since, const QString &keyword = QString(),
+                        int limit = 1000) const;
     // 设备端日志：写服务器「工作路径/数据库/设备日志.txt」，滚动覆盖（超 2MB 裁掉前半），
     // 不进 op_log 表，避免 QT 用户日志页加载大量设备日志卡顿/崩溃
     void appendDeviceLog(const QString &line);
@@ -247,6 +290,15 @@ private:
     void createTables();
     void ensureProductColumns(); // 为已存在的库补齐新增列（数量三字段）
     void ensureTechProjectColumns(); // 为已存在的 tech_project 表补齐 fold_state
+    void recalcTechProjectProgress(int projectId, const QString &now,
+                                   bool touchUpdatedAt = true); // 按已完成计划节点回算项目总进度
+    void renumberTechProjectPlans(int projectId); // 计划节点新增/修改/删除后重排 sort_no
+    void ensureTechConfirmColumns(); // 为已存在的 tech_confirm 表补齐 due_date/created_by
+    void ensureLandingPartColumns(); // 为已存在的 tech_landing_part 表补齐附件列
+    void ensureLandingDocColumns();  // 为已存在的 tech_landing_doc 表补齐关联产品列
+    void ensureLandingProjectColumns(); // 为已存在的 tech_landing_project 表补齐关联产品列
+    void ensureLandingReviewColumns();  // 为已存在的 tech_landing_review 表补齐纸质评审单字段
+    void normalizeLandingStatuses(); // 项目落地状态/评审结论按新口径归并旧值
     void ensureMoldColumns();    // 为已存在的 mold_item 表补齐新增列
     void migrateLegacyProductTable();  // 旧库 UNIQUE(category,material_code) 迁移为 UNIQUE(category,model)
     void renameDrawingsByNameModel();    // 存量图纸归档目录修正（保留原文件名，幂等）

@@ -1431,7 +1431,9 @@ void MaterialCodeDialog::onApply()
             }
             if (missingProducts.size() > n)
                 sample << QStringLiteral("  …… 另有 %1 个").arg(missingProducts.size() - n);
-            writeMissingZeros = NdMessageBox::question(
+            // 使用 sticky 确认窗：用户切到别的应用核对数量时弹窗不会消失，
+            // 未点「确定」前 writeMissingZeros 保持 false，这些产品的数量不会误写 0。
+            writeMissingZeros = NdMessageBox::questionSticky(
                 this, QStringLiteral("检测到未录入数量的产品"),
                 QStringLiteral("以下 %1 个产品之前有数量录入，但 %2 的截图中未识别到最新数量：\n%3\n\n"
                                "请确认截图是否未截全，还是数量确实为 0。\n"

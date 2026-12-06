@@ -230,7 +230,7 @@ EntryDialog::EntryDialog(QWidget *parent) : QWidget(parent)
     const QStringList tabNames = {QStringLiteral("产品录入"), QStringLiteral("数量录入")};
     for (const QString &name : tabNames) {
         QPushButton *b = new QPushButton(name, tabBar);
-        b->setObjectName(QStringLiteral("catTab"));
+        b->setObjectName(QStringLiteral("catTab3"));
         b->setCheckable(true);
         b->setCursor(Qt::PointingHandCursor);
         b->setFocusPolicy(Qt::NoFocus); // 去掉点击后的焦点虚线/灰边
@@ -520,6 +520,14 @@ void EntryDialog::setEntryTab(int idx)
         b->setChecked(true);
     if (m_pasteShortcut) m_pasteShortcut->setEnabled(idx == 0);
     if (m_qtyPanel) m_qtyPanel->setPasteEnabled(idx == 1);
+}
+
+void EntryDialog::setProductTabText(const QString &text)
+{
+    if (m_tabGroup) {
+        if (QAbstractButton *b = m_tabGroup->button(0))
+            b->setText(text);
+    }
 }
 
 void EntryDialog::switchToProductEntry()
@@ -1022,6 +1030,7 @@ QString EntryDialog::ensureImageFile()
 // 清空表单，准备下一次录入
 void EntryDialog::resetForm()
 {
+    setProductTabText(QStringLiteral("产品录入"));
     cancelRunningOcr(); // 重置/载入其它产品时，丢弃上一次未完成的识别
     m_editingId = -1;
     m_pickedFile.clear();
@@ -1668,9 +1677,10 @@ QStringList EntryDialog::applyOcrText(const QString &text, const QString &fileNa
 void EntryDialog::loadProduct(int id)
 {
     resetForm();
-    switchToProductEntry(); // 补充信息 / 修改一律进「产品录入」，不沿用上次的数量录入子菜单
+    switchToProductEntry(); // 补充信息 / 修改一律进产品页，不沿用上次的数量录入子菜单
     const Product p = DatabaseManager::instance().productById(id);
     if (p.id < 0) return;
+    setProductTabText(QStringLiteral("产品修改"));
     m_editingId = id;
     m_pickedFile.clear();
     m_existingDrawingPath.clear();

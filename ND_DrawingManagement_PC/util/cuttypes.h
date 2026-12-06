@@ -75,6 +75,7 @@ struct CutTask
     int planId = 0;           // 所属生产计划；0=旧任务（计划表功能前）
     QString planDate;         // 计划日期，用于任务号前段
     QString planName;         // 计划名称（cut_plan.name，如 ND-HY-FT-F008 (D000)），设备端显示「计划」
+    QString taskGroup;        // 任务组 A/B/C/D（来自 cut_plan.task_group），设备端按此优先级取任务
     int itemId = 0;
     int machineId = 0;
     int quantity = 1;         // 任务数量
@@ -120,6 +121,7 @@ struct CutTask
         o[QStringLiteral("planId")] = planId;
         o[QStringLiteral("planDate")] = planDate;
         o[QStringLiteral("planName")] = planName;
+        o[QStringLiteral("taskGroup")] = taskGroup;
         o[QStringLiteral("itemId")] = itemId;
         o[QStringLiteral("machineId")] = machineId;
         o[QStringLiteral("quantity")] = quantity;
@@ -154,6 +156,7 @@ struct CutTask
         t.planId = o.value(QStringLiteral("planId")).toInt();
         t.planDate = o.value(QStringLiteral("planDate")).toString();
         t.planName = o.value(QStringLiteral("planName")).toString();
+        t.taskGroup = o.value(QStringLiteral("taskGroup")).toString().trimmed().toUpper();
         t.itemId = o.value(QStringLiteral("itemId")).toInt();
         t.machineId = o.value(QStringLiteral("machineId")).toInt();
         t.quantity = o.value(QStringLiteral("quantity")).toInt();
@@ -191,6 +194,7 @@ struct CutPlan
     QString name;             // 型号（冗余，来自线束）
     QString planDate;         // 计划日期 yyyy-MM-dd
     int dispatching = 0;      // 是否派工中
+    QString taskGroup;        // 任务组 A/B/C/D；仅派工中计划有值，取消派工后置空
     QString creator;
     QString createdAt;
     int totalRows = 0;        // 明细条数
@@ -209,6 +213,7 @@ struct CutPlan
         o[QStringLiteral("name")] = name;
         o[QStringLiteral("planDate")] = planDate;
         o[QStringLiteral("dispatching")] = dispatching;
+        o[QStringLiteral("taskGroup")] = taskGroup;
         o[QStringLiteral("creator")] = creator;
         o[QStringLiteral("createdAt")] = createdAt;
         o[QStringLiteral("totalRows")] = totalRows;
@@ -224,6 +229,7 @@ struct CutPlan
         p.name = o.value(QStringLiteral("name")).toString();
         p.planDate = o.value(QStringLiteral("planDate")).toString();
         p.dispatching = o.value(QStringLiteral("dispatching")).toInt();
+        p.taskGroup = o.value(QStringLiteral("taskGroup")).toString().trimmed().toUpper();
         p.creator = o.value(QStringLiteral("creator")).toString();
         p.createdAt = o.value(QStringLiteral("createdAt")).toString();
         p.totalRows = o.value(QStringLiteral("totalRows")).toInt();
@@ -288,6 +294,55 @@ struct CutMachine
         m.capabilities = o.value(QStringLiteral("capabilities")).toString();
         m.active = o.value(QStringLiteral("active")).toInt(1);
         return m;
+    }
+};
+
+// 下线标签打印记录：每次设备打印一张标签写一条，存于 cut_print_log。
+struct CutPrintLog
+{
+    int id = 0;
+    int taskId = 0;
+    QString taskNo;      // 三段式用户任务号（查询时计算，与下线任务页一致）
+    QString model;       // 型号（查询时从关联任务取）
+    int machineId = 0;
+    QString machineName; // 机台名（一号机…），查询时关联
+    QString operatorName;
+    QString labelNo;
+    int copies = 0;
+    QString result;
+    QString createdAt;   // ISO 时间字符串，Qt::ISODate
+
+    QJsonObject toJson() const
+    {
+        QJsonObject o;
+        o[QStringLiteral("id")] = id;
+        o[QStringLiteral("task_id")] = taskId;
+        o[QStringLiteral("task_no")] = taskNo;
+        o[QStringLiteral("model")] = model;
+        o[QStringLiteral("machine_id")] = machineId;
+        o[QStringLiteral("machine_name")] = machineName;
+        o[QStringLiteral("operator")] = operatorName;
+        o[QStringLiteral("label_no")] = labelNo;
+        o[QStringLiteral("copies")] = copies;
+        o[QStringLiteral("result")] = result;
+        o[QStringLiteral("created_at")] = createdAt;
+        return o;
+    }
+    static CutPrintLog fromJson(const QJsonObject &o)
+    {
+        CutPrintLog p;
+        p.id = o.value(QStringLiteral("id")).toInt();
+        p.taskId = o.value(QStringLiteral("task_id")).toInt();
+        p.taskNo = o.value(QStringLiteral("task_no")).toString();
+        p.model = o.value(QStringLiteral("model")).toString();
+        p.machineId = o.value(QStringLiteral("machine_id")).toInt();
+        p.machineName = o.value(QStringLiteral("machine_name")).toString();
+        p.operatorName = o.value(QStringLiteral("operator")).toString();
+        p.labelNo = o.value(QStringLiteral("label_no")).toString();
+        p.copies = o.value(QStringLiteral("copies")).toInt();
+        p.result = o.value(QStringLiteral("result")).toString();
+        p.createdAt = o.value(QStringLiteral("created_at")).toString();
+        return p;
     }
 };
 
@@ -400,42 +455,55 @@ inline bool cutRuleParseRange(const QString &text, double *lo, double *hi)
     return true;
 }
 
-// 取「A改B / A改为B」里真正参与业务匹配的编码 B：
-//   PP2011101改828904-1      → 828904-1
-//   PP2011101改为90115油嘴    → 90115油嘴
-// 取最后一个「改」之后的内容，自动覆盖「改」和「改为」两种写法。
-// 没有「改」时原样返回。表格显示仍用原始完整串，只有规则匹配用本函数的结果。
-inline QString cutEffectiveCode(const QString &text)
+// 取分隔词之后的内容：分隔词由 keywords（竖线分隔）指定，长优先匹配。
+// 默认 keywords="改为|换为|改|换" —— 支持「改为 B」「换为 B」「改 B」「换 B」四种写法。
+// 没有命中任何分隔词时原样返回。表格显示仍用原始完整串，只有规则匹配用本函数结果。
+inline QString cutEffectiveCode(const QString &text,
+                                const QString &keywords = QStringLiteral("改为|换为|改|换"))
 {
-    const int idx = text.lastIndexOf(QStringLiteral("改"));
-    if (idx < 0) return text;
-    int start = idx + 1;
-    // 「改为」：跳过「为」字，只留后面的编码
-    if (text.mid(start, 1) == QStringLiteral("为")) ++start;
-    return text.mid(start).trimmed();
+    if (text.isEmpty()) return text;
+    const QStringList ks = keywords.split(QLatin1Char('|'), Qt::SkipEmptyParts);
+    // 按长度降序：长词（改为/换为）先匹配，避免短词（改/换）抢了位置
+    QStringList sorted = ks;
+    std::stable_sort(sorted.begin(), sorted.end(),
+                     [](const QString &a, const QString &b) { return a.size() > b.size(); });
+    int bestIdx = -1;
+    int bestLen = 0;
+    for (const QString &kw : sorted) {
+        if (kw.isEmpty()) continue;
+        const int idx = text.lastIndexOf(kw);
+        if (idx > bestIdx || (idx == bestIdx && kw.size() > bestLen)) {
+            bestIdx = idx;
+            bestLen = kw.size();
+        }
+    }
+    if (bestIdx < 0) return text;
+    return text.mid(bestIdx + bestLen).trimmed();
 }
 
 // 规则待匹配文本：按 field 取出明细中参与比对的内容。
 // 防水栓信息来自「左压前作业 / 右压前作业」两列，不掺入端子。
 // 「A改B」格式按 B 匹配（见 cutEffectiveCode），显示层不受影响。
-inline QString cutRuleHaystack(const CutItem &it, const QString &field)
+inline QString cutRuleHaystack(const CutItem &it, const QString &field,
+                               const QString &keywords = QStringLiteral("改为|换为|改|换"))
 {
     if (field == QLatin1String("section"))  return it.section;
-    if (field == QLatin1String("terminal")) return cutEffectiveCode(it.terminalLeft) + QLatin1Char(' ') + cutEffectiveCode(it.terminalRight);
-    if (field == QLatin1String("seal"))     return cutEffectiveCode(it.workLeft) + QLatin1Char(' ') + cutEffectiveCode(it.workRight);
+    if (field == QLatin1String("terminal")) return cutEffectiveCode(it.terminalLeft, keywords) + QLatin1Char(' ') + cutEffectiveCode(it.terminalRight, keywords);
+    if (field == QLatin1String("seal"))     return cutEffectiveCode(it.workLeft, keywords) + QLatin1Char(' ') + cutEffectiveCode(it.workRight, keywords);
     if (field == QLatin1String("color"))    return it.color;
     if (field == QLatin1String("material")) return it.material;
     return it.section + QLatin1Char(' ')
-           + cutEffectiveCode(it.terminalLeft) + QLatin1Char(' ') + cutEffectiveCode(it.terminalRight);
+           + cutEffectiveCode(it.terminalLeft, keywords) + QLatin1Char(' ') + cutEffectiveCode(it.terminalRight, keywords);
 }
 
 // 屏蔽类线束：端子 / 防水栓（压前作业） / 材质任一列含「屏蔽」，
 // 统一归「其他」机台由人工/手动下线，五台自动机都不接。
-inline bool cutItemHasShield(const CutItem &it)
+inline bool cutItemHasShield(const CutItem &it,
+                             const QString &keywords = QStringLiteral("改为|换为|改|换"))
 {
     const QString kw = QStringLiteral("屏蔽");
-    return cutRuleHaystack(it, QLatin1String("terminal")).contains(kw)
-        || cutRuleHaystack(it, QLatin1String("seal")).contains(kw)
+    return cutRuleHaystack(it, QLatin1String("terminal"), keywords).contains(kw)
+        || cutRuleHaystack(it, QLatin1String("seal"), keywords).contains(kw)
         || cutRuleHaystack(it, QLatin1String("material")).contains(kw);
 }
 
@@ -448,6 +516,65 @@ inline QString cutMaterialKey(const CutItem &it)
     return it.section.trimmed().toUpper() + QLatin1Char('|') + it.color.trimmed().toUpper();
 }
 
+// 工作量统计：按机台或操作员汇总（时间范围内已完成任务）
+struct CutWorkloadRow
+{
+    QString name;             // 机台名 / 操作员名
+    int wireKinds = 0;        // 线材种类数（同截面+同色去重）
+    int circuitCount = 0;     // 回路总数（任务条数）
+    double totalLength = 0;   // 下线总长 = wire_length * done_qty
+
+    QJsonObject toJson() const
+    {
+        QJsonObject o;
+        o[QStringLiteral("name")] = name;
+        o[QStringLiteral("wireKinds")] = wireKinds;
+        o[QStringLiteral("circuitCount")] = circuitCount;
+        o[QStringLiteral("totalLength")] = totalLength;
+        return o;
+    }
+    static CutWorkloadRow fromJson(const QJsonObject &o)
+    {
+        CutWorkloadRow r;
+        r.name = o.value(QStringLiteral("name")).toString();
+        r.wireKinds = o.value(QStringLiteral("wireKinds")).toInt();
+        r.circuitCount = o.value(QStringLiteral("circuitCount")).toInt();
+        r.totalLength = o.value(QStringLiteral("totalLength")).toDouble();
+        return r;
+    }
+};
+
+// 压接图：绑定线束型号，PDF 存服务器固定目录
+struct CrimpDrawing
+{
+    int id = 0;
+    QString model;            // 线束型号 / name，如 HRC-YPKLG-ZXS-091（S001）
+    QString fileName;         // 原始文件名
+    QString filePath;         // 相对路径（相对压接图目录）
+    QString uploadedAt;
+
+    QJsonObject toJson() const
+    {
+        QJsonObject o;
+        o[QStringLiteral("id")] = id;
+        o[QStringLiteral("model")] = model;
+        o[QStringLiteral("fileName")] = fileName;
+        o[QStringLiteral("filePath")] = filePath;
+        o[QStringLiteral("uploadedAt")] = uploadedAt;
+        return o;
+    }
+    static CrimpDrawing fromJson(const QJsonObject &o)
+    {
+        CrimpDrawing d;
+        d.id = o.value(QStringLiteral("id")).toInt();
+        d.model = o.value(QStringLiteral("model")).toString();
+        d.fileName = o.value(QStringLiteral("fileName")).toString();
+        d.filePath = o.value(QStringLiteral("filePath")).toString();
+        d.uploadedAt = o.value(QStringLiteral("uploadedAt")).toString();
+        return d;
+    }
+};
+
 // 规则具体度：数值越小越具体。命中多条时先看专用件（端子/防水栓），再看线径范围。
 inline int cutRuleSpecificity(const CutRule &r)
 {
@@ -458,7 +585,8 @@ inline int cutRuleSpecificity(const CutRule &r)
 }
 
 // 一条派单规则是否命中某条明细
-inline bool cutRuleMatches(const CutRule &r, const CutItem &it)
+inline bool cutRuleMatches(const CutRule &r, const CutItem &it,
+                           const QString &keywords = QStringLiteral("改为|换为|改|换"))
 {
     if (r.isRange()) {
         const double v = cutSectionNumber(it.section);
@@ -472,7 +600,7 @@ inline bool cutRuleMatches(const CutRule &r, const CutItem &it)
     }
     const QString needle = r.matchValue.trimmed();
     if (needle.isEmpty()) return false;
-    const QString hay = cutRuleHaystack(it, r.field);
+    const QString hay = cutRuleHaystack(it, r.field, keywords);
     if (r.matchType == QLatin1String("exact"))
         return hay.trimmed().compare(needle, Qt::CaseInsensitive) == 0;
     if (r.matchType == QLatin1String("prefix"))

@@ -59,7 +59,8 @@ public:
     QList<QPair<int, QString>> listUsers() const;
     bool verifyUser(const QString &name, const QString &password) const;
     // 用户操作日志（日志只在服务器落库，客户端只读）
-    QList<OpLog> opLogs(const QDateTime &since) const;
+    QList<OpLog> opLogs(const QDateTime &since, const QString &keyword = QString(),
+                        int limit = 1000) const;
 
     // ---- ERP 库存档案（只读查询）----
     QList<StockBatch> stockBatches(QString *err = nullptr) const;
@@ -127,18 +128,32 @@ public:
     bool cutDeletePlan(int planId, QString *err);
     bool cutSetPlanDispatching(int planId, bool on, QString *err);
     bool cutSetPlanQuantity(int planId, int quantity, QString *err);
+    bool cutSetPlanGroup(int planId, const QString &group, QString *err);
+    bool cutPromoteTaskGroup(const QString &from, const QString &to, QString *err);
+    QList<CutWorkloadRow> cutWorkload(const QString &startDate, const QString &endDate,
+                                      bool byOperator, QString *err) const;
+    QList<CrimpDrawing> cutCrimpDrawings(const QString &model, QString *err) const;
+    int cutSaveCrimpDrawing(const QString &model, const QString &fileName,
+                            const QByteArray &data, QString *err);
+    bool cutDeleteCrimpDrawing(int id, QString *err);
     bool cutPlanDispatchPreview(QList<CutTask> *tasks, int *fixedCount, int *balancedCount,
                                 QString *err, const QList<int> &allowedMachineIds = QList<int>(),
-                                const QStringList &enabledFields = CutRule::allFields());
+                                const QStringList &enabledFields = CutRule::allFields(),
+                                bool groupByMaterial = true,
+                                const QString &group = QString());
     bool cutCommitPlanDispatch(const QList<CutAssign> &assigns, QString *err);
+    int  cutRollbackPlanDispatch(const QList<int> &planIds, QString *err);
     QList<CutItem> cutItems(int batchId, QString *err = nullptr) const;
     int cutImportBatch(const CutBatch &batch, const QList<CutItem> &items, QString *err);
     bool cutDeleteBatch(int batchId, QString *err);
     QList<CutMachine> cutMachines(QString *err = nullptr) const;
+    QList<CutPrintLog> cutPrintLogs(const QString &keyword = QString(), int limit = 1000) const;
     bool cutSaveMachine(CutMachine *m, QString *err);
     QList<CutRule> cutRules(QString *err = nullptr) const;
     bool cutSaveRule(CutRule *r, QString *err);
     bool cutDeleteRule(int id, QString *err);
+    QString cutCodeSeparators();
+    bool setCutCodeSeparators(const QString &sep, QString *err = nullptr);
     bool cutDispatch(int batchId, int machineId, const QList<int> &itemIds,
                      int quantity, QString *err);
     bool cutAutoDispatch(int batchId, int quantity, int *fixedCount, int *balancedCount,

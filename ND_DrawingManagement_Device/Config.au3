@@ -80,7 +80,7 @@ Func _ConfigLoad()
     EndIf
     If Not FileExists($gConfigPath) Then _ConfigCreateDefault()
 
-    $gServer = IniRead($gConfigPath, "device", "server", "http://192.168.1.16:8080")
+    $gServer = IniRead($gConfigPath, "device", "server", "http://192.168.1.233:8080")
     $gMachineNo = Int(IniRead($gConfigPath, "device", "machineNo", "1"))
     $gDeviceKey = IniRead($gConfigPath, "device", "deviceKey", "ND-M1")
     $gPrinterName = IniRead($gConfigPath, "printer", "name", "DL-720C")
@@ -156,7 +156,7 @@ Func _ConfigLoad()
 EndFunc
 
 Func _ConfigCreateDefault()
-    IniWrite($gConfigPath, "device", "server", "http://192.168.1.16:8080")
+    IniWrite($gConfigPath, "device", "server", "http://192.168.1.233:8080")
     IniWrite($gConfigPath, "device", "machineNo", "1")
     IniWrite($gConfigPath, "device", "machineName", "")
     IniWrite($gConfigPath, "device", "deviceKey", "ND-M1")

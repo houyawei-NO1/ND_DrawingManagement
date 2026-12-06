@@ -20,6 +20,7 @@ find_package(Qt6 COMPONENTS
     HttpServer
     Pdf
     PdfWidgets
+    PrintSupport
     Svg
     REQUIRED
 )
@@ -130,6 +131,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     Qt6::HttpServer
     Qt6::Pdf
     Qt6::PdfWidgets
+    Qt6::PrintSupport
     Qt6::Svg
 )
 

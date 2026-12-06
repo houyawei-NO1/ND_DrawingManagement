@@ -229,9 +229,10 @@ struct SstCursor
     int si = 0;
     int p = 8; // SST 记录头：cstTotal(4) + cstUnique(4)
 
-    // BIFF8 规定：字符串跨 CONTINUE 记录时，新段首字节是这一段的压缩标志，
-    // 读取任何数据（含 3 字节字符串头、富文本 run、扩展数据）跨段都必须跳过它。
-    bool ensure(bool *wide = nullptr)
+    // 只有「字符数据」跨 CONTINUE 记录时，新段首字节才是这一段的压缩标志，
+    // 需要跳过并据此更新 wide；字符串头 / 富文本 run / 拼音扩展数据跨段时
+    // 首字节是真实数据，不能跳过（否则从第 554 个字符串起整体错位）。
+    bool ensureChars(bool *wide = nullptr)
     {
         while (si < segs->size() && p >= segs->at(si).size()) {
             ++si;
@@ -244,12 +245,22 @@ struct SstCursor
         return si < segs->size() && p <= segs->at(si).size();
     }
 
+    // 非字符数据跨段：首字节是数据本身，直接归零续读，不跳过。
+    bool ensurePlain()
+    {
+        while (si < segs->size() && p >= segs->at(si).size()) {
+            p -= segs->at(si).size();
+            ++si;
+        }
+        return si < segs->size();
+    }
+
     QByteArray readPlain(int n)
     {
         QByteArray out;
         out.reserve(n);
         while (n > 0) {
-            if (!ensure())
+            if (!ensurePlain())
                 break;
             const QByteArray &s = segs->at(si);
             const int take = qMin(n, s.size() - p);
@@ -268,7 +279,7 @@ struct SstCursor
         out.reserve(cch);
         int left = cch;
         while (left > 0) {
-            if (!ensure(&wide))
+            if (!ensureChars(&wide))
                 break;
             const QByteArray &s = segs->at(si);
             const int unit = wide ? 2 : 1;

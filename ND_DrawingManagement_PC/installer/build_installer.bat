@@ -11,7 +11,7 @@ REM Qt 6 mingw windeployqt
 set "WIND_DEPLOY=D:\Qt\6.8.3\mingw_64\bin\windeployqt.exe"
 
 REM ===================== Project paths =====================
-set "SRC_BIN=E:\HouYawei\01.QTProject\ND_DrawingManagement\build\Qt_6_8_3_mingw_64-Release\bin"
+set "SRC_BIN=E:\HouYawei\01.QTProject\ND_DrawingManagement\ND_DrawingManagement_PC\_build_check\bin"
 set "OCR_SRC=E:\HouYawei\01.QTProject\ND_DrawingManagement\ND_DrawingManagement_PC\ocr"
 set "HEIF_SRC=E:\HouYawei\01.QTProject\ND_DrawingManagement\ND_DrawingManagement_PC\third_party\libheif"
 set "INSTALLER_DIR=%~dp0"

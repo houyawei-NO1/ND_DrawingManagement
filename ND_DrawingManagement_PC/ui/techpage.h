@@ -13,6 +13,7 @@ class QListWidget;
 class QLabel;
 class QPushButton;
 class QLineEdit;
+class QTextBrowser;
 
 // 技术板块：项目管理 / 技术确认 / 技术通知
 class TechPage : public QWidget
@@ -26,6 +27,7 @@ public:
 
 private slots:
     void reloadConfirm();
+    void showConfirmDetail();
     void addConfirm();
     void editConfirm();
     void deleteConfirm();
@@ -42,8 +44,7 @@ private slots:
     void deleteProject();
     void reloadProjectData();
 
-    void addProgress();
-    void deleteProgress();
+    void showItemDetail();
     void addItem();
     void editItem();
     void deleteItem();
@@ -55,6 +56,14 @@ private slots:
     void deletePlan();
     void completePlan();
     void delayPlan();
+    void movePlanUp();
+    void movePlanDown();
+
+    void reloadLanding();
+    void showLandingPartChildren();
+    void showLandingReviewDetail();
+    void showLandingDocDetail();
+    void showLandingChangeDetail();
 
 private:
     QJsonArray query(const QString &kind, const QJsonObject &args = QJsonObject());
@@ -67,10 +76,12 @@ private:
     QString projectPriority(const QJsonObject &project);
     void renderProjects();
     void selectProject(int id);
+    void setProjectTitle(const QString &html);
 
     QWidget *buildConfirmPage();
     QWidget *buildNoticePage();
     QWidget *buildProjectPage();
+    QWidget *buildLandingPage();
 
     bool m_loggedIn = false;
     int m_selectedProjectId = -1;
@@ -81,14 +92,41 @@ private:
     QWidget *m_confirmPage = nullptr;
     QWidget *m_noticePage = nullptr;
     QWidget *m_projectPage = nullptr;
+    QWidget *m_landingPage = nullptr;
+
+    // 项目落地 / 量产导入：与研发过程的「项目管理」完全独立
+    QJsonArray m_landingProjects;
+    int m_landingProjectId = -1;
+    QListWidget *m_landingProjectList = nullptr;
+    QLineEdit *m_edtLandingSearch = nullptr;
+    QTextBrowser *m_landingStatus = nullptr;
+    QTableWidget *m_landingDocTable = nullptr;
+    QTextBrowser *m_landingDocDetail = nullptr;
+    QTableWidget *m_landingPartTable = nullptr;
+    QTextBrowser *m_landingPartDetail = nullptr;
+    QLineEdit *m_edtLandingPartSearch = nullptr;
+    QTableWidget *m_landingRevTable = nullptr;
+    QLineEdit *m_edtLandingRevSearch = nullptr;
+    QTableWidget *m_landingMoldTable = nullptr;
+    QTableWidget *m_landingReviewTable = nullptr;
+    QTableWidget *m_landingSnapshotTable = nullptr;
+    QTableWidget *m_landingFindingTable = nullptr;   // 电子评审单：本版物料的「问题 + 改进要求」
+    QTextBrowser *m_landingReviewDetail = nullptr;
+    QTableWidget *m_landingChangeTable = nullptr;
+    QTextBrowser *m_landingChangeDetail = nullptr;
+    QTableWidget *m_landingSummaryTable = nullptr;
 
     QTableWidget *m_confirmTable = nullptr;
+    QTextBrowser *m_confirmDetail = nullptr;
+    QTextBrowser *m_confirmReplyDetail = nullptr;
     QTableWidget *m_noticeTable = nullptr;
 
     QListWidget *m_projectList = nullptr;
+    QLineEdit *m_edtProjectSearch = nullptr; // 项目列表快速定位
     QLabel *m_projectInfo = nullptr;
-    QTableWidget *m_progressTable = nullptr;
+    QList<QLabel *> m_projectTitleLabels;    // 三个三级页签各自的项目标题
     QTableWidget *m_itemTable = nullptr;
+    QTextBrowser *m_itemDetail = nullptr;
     QTableWidget *m_issueTable = nullptr;
     QTableWidget *m_planTable = nullptr;
 

@@ -2,6 +2,7 @@
 #include "db/databasemanager.h"
 #include "updatemanager.h"
 
+#include <QSqlQuery>
 #include <QHttpServer>
 #include <QHttpServerRequest>
 #include <QHttpServerResponse>
@@ -26,6 +27,17 @@
 #include <QDate>
 #include <QDateTime>
 #include <QMap>
+#include <QPdfDocument>
+#include <QPdfSelection>
+#include <QPainter>
+#include <QPen>
+#include <QColor>
+#include <QImage>
+#include <QBuffer>
+#include <QRegularExpression>
+
+// Content-Disposition 前向声明（定义在文件后半段，HTTP 路由先用到）
+static QByteArray attachmentDispositionWithName(QString name);
 
 // 同步数据格式版本：手机端据此判断是否需整体重建本地库
 static const int kSyncSchemaVersion = 1;
@@ -188,6 +200,258 @@ LanHttpServer::LanHttpServer(QObject *parent) : QObject(parent)
         return QHttpServerResponse("text/html; charset=utf-8", buildIndexPage());
     });
 
+    // 压接图 PDF：按 id 从数据库取相对路径，限制在压接图目录内，供网页 iframe 显示
+    m_http->route(QStringLiteral("/api/crimp/pdf"), [this](const QHttpServerRequest &req) {
+        const QString idStr = req.query().queryItemValue(QStringLiteral("id"));
+        bool ok = false;
+        const int id = idStr.toInt(&ok);
+        if (!ok || id <= 0) return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        const QList<CrimpDrawing> list = DatabaseManager::instance().cutCrimpDrawings();
+        QString rel;
+        for (const CrimpDrawing &d : list) if (d.id == id) { rel = d.filePath; break; }
+        if (rel.isEmpty()) return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        const QString dir = DatabaseManager::instance().crimpDrawingDirectory();
+        if (dir.isEmpty()) return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        // QDir::cleanPath 统一把分隔符规范成 '/'，因此前缀校验也必须用 '/'。
+        // 之前用 QDir::separator()（Windows 是 '\'）拼接，导致 abs 永远不以该前缀开头 → 全部 404。
+        const QString base = QDir::cleanPath(dir);
+        const QString abs = QDir::cleanPath(base + QLatin1Char('/') + QFileInfo(rel).fileName());
+        if (!abs.startsWith(base + QLatin1Char('/')))
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        if (!QFileInfo::exists(abs)) return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        return QHttpServerResponse::fromFile(abs);
+    });
+
+    // 项目资料文件下载：按 id 查 tech_landing_doc.file_path，校验在 storageRoot 内后返回文件
+    m_http->route(QStringLiteral("/api/landing/doc"), [this](const QHttpServerRequest &req) {
+        recordWebClient(req.remoteAddress().toString());
+        const QString idStr = req.query().queryItemValue(QStringLiteral("id"));
+        bool ok = false;
+        const int id = idStr.toInt(&ok);
+        if (!ok || id <= 0)
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        QSqlQuery q(DatabaseManager::instance().database());
+        q.prepare(QStringLiteral("SELECT file_path, orig_name FROM tech_landing_doc WHERE id=?"));
+        q.addBindValue(id);
+        if (!q.exec() || !q.next())
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        const QString rel = q.value(0).toString();
+        const QString origName = q.value(1).toString();
+        if (rel.isEmpty())
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        // 安全：路径必须在 storageRoot 下
+        const QString root = QDir::cleanPath(DatabaseManager::instance().storageRoot());
+        const QString abs = QDir::cleanPath(root + QLatin1Char('/') + rel);
+        if (!abs.startsWith(root + QLatin1Char('/')))
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        if (!QFileInfo::exists(abs))
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        // fromFile 已带 Content-Length / Content-Type，补附件文件名
+        QHttpServerResponse resp = QHttpServerResponse::fromFile(abs);
+        QHttpHeaders hdr = resp.headers();
+        // 优先用原始文件名做下载名，否则用磁盘文件名
+        const QString displayName = origName.isEmpty() ? QFileInfo(abs).fileName() : origName;
+        hdr.append(QHttpHeaders::WellKnownHeader::ContentDisposition,
+                   attachmentDispositionWithName(displayName));
+        resp.setHeaders(hdr);
+        return resp;
+    });
+
+    // 评审单附件下载：评审记录里直接拖入/选择的扫描件、签字页
+    m_http->route(QStringLiteral("/api/landing/review_file"), [this](const QHttpServerRequest &req) {
+        recordWebClient(req.remoteAddress().toString());
+        bool ok = false;
+        const int id = req.query().queryItemValue(QStringLiteral("id")).toInt(&ok);
+        if (!ok || id <= 0)
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        QSqlQuery q(DatabaseManager::instance().database());
+        q.prepare(QStringLiteral("SELECT attachment_file, attachment_name FROM tech_landing_review WHERE id=?"));
+        q.addBindValue(id);
+        if (!q.exec() || !q.next())
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        const QString rel = q.value(0).toString();
+        const QString origName = q.value(1).toString();
+        if (rel.isEmpty())
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        const QString root = QDir::cleanPath(DatabaseManager::instance().storageRoot());
+        const QString abs = QDir::cleanPath(root + QLatin1Char('/') + rel);
+        if (!abs.startsWith(root + QLatin1Char('/')) || !QFileInfo::exists(abs))
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        QHttpServerResponse resp = QHttpServerResponse::fromFile(abs);
+        QHttpHeaders hdr = resp.headers();
+        const QString displayName = origName.isEmpty() ? QFileInfo(abs).fileName() : origName;
+        hdr.append(QHttpHeaders::WellKnownHeader::ContentDisposition,
+                   attachmentDispositionWithName(displayName));
+        resp.setHeaders(hdr);
+        return resp;
+    });
+
+    // 压接图关键词定位：返回该 PDF 中包含关键词的页码（1 起），
+    // 网页端据此把内置 PDF 查看器跳到对应页并高亮关键词（#page=N&search=kw）。
+    m_http->route(QStringLiteral("/api/crimp/search"), [this](const QHttpServerRequest &req) {
+        recordWebClient(req.remoteAddress().toString());
+        const auto q = req.query();
+        bool ok = false;
+        const int id = q.queryItemValue(QStringLiteral("id")).toInt(&ok);
+        const QString kwRaw = q.queryItemValue(QStringLiteral("kw")).trimmed();
+        if (!ok || id <= 0 || kwRaw.isEmpty())
+            return QHttpServerResponse("application/json; charset=utf-8",
+                                       QByteArray("{\"ok\":false,\"pages\":[]}"));
+        QList<CrimpDrawing> list = DatabaseManager::instance().cutCrimpDrawings();
+        QString rel;
+        for (const CrimpDrawing &d : list) if (d.id == id) { rel = d.filePath; break; }
+        const QString dir = DatabaseManager::instance().crimpDrawingDirectory();
+        const QString base = QDir::cleanPath(dir);
+        const QString abs = QDir::cleanPath(base + QLatin1Char('/') + QFileInfo(rel).fileName());
+        if (rel.isEmpty() || dir.isEmpty() || !abs.startsWith(base + QLatin1Char('/'))
+            || !QFileInfo::exists(abs))
+            return QHttpServerResponse("application/json; charset=utf-8",
+                                       QByteArray("{\"ok\":false,\"pages\":[]}"));
+
+        QPdfDocument doc;
+        if (doc.load(abs) != QPdfDocument::Error::None)
+            return QHttpServerResponse("application/json; charset=utf-8",
+                                       QByteArray("{\"ok\":false,\"pages\":[]}"));
+        // 图纸 PDF 的文字经常被拆成「B 01」「B-01」等，比较前先去掉所有空白再匹配
+        auto squash = [](const QString &s) {
+            QString t = s;
+            t.remove(QRegularExpression(QStringLiteral("\\s+")));
+            return t;
+        };
+        const QString kw = squash(kwRaw).toUpper();
+        QJsonArray pages;
+        int textPages = 0;
+        const int pageCount = doc.pageCount();
+        for (int i = 0; i < pageCount; ++i) {
+            const QString txt = doc.getAllText(i).text();
+            if (txt.trimmed().isEmpty()) continue;   // 扫描件没有文字层
+            ++textPages;
+            if (pages.size() >= 20) continue;        // 命中页过多时只取前 20 页
+            if (squash(txt).toUpper().contains(kw)) pages.append(i + 1);
+        }
+        QJsonObject res;
+        res[QStringLiteral("ok")] = true;
+        res[QStringLiteral("pages")] = pages;
+        res[QStringLiteral("pageCount")] = pageCount;
+        res[QStringLiteral("hasText")] = (textPages > 0);   // false = 扫描件，无法定位
+        return QHttpServerResponse("application/json; charset=utf-8",
+                                   QJsonDocument(res).toJson(QJsonDocument::Compact));
+    });
+
+    // 压接图关键词局部放大：返回命中关键词周围一小块区域的高清 PNG（红框标出关键词），
+    // 供网页右侧直接放大显示，避免浏览器内置 PDF 查看器只能整页缩放、看不清细节。
+    m_http->route(QStringLiteral("/api/crimp/locate"), [this](const QHttpServerRequest &req) {
+        recordWebClient(req.remoteAddress().toString());
+        const auto q = req.query();
+        bool ok = false;
+        const int id = q.queryItemValue(QStringLiteral("id")).toInt(&ok);
+        const QString kwRaw = q.queryItemValue(QStringLiteral("kw")).trimmed();
+        if (!ok || id <= 0 || kwRaw.isEmpty())
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        const QList<CrimpDrawing> list = DatabaseManager::instance().cutCrimpDrawings();
+        QString rel;
+        for (const CrimpDrawing &d : list) if (d.id == id) { rel = d.filePath; break; }
+        const QString dir = DatabaseManager::instance().crimpDrawingDirectory();
+        const QString base = QDir::cleanPath(dir);
+        const QString abs = QDir::cleanPath(base + QLatin1Char('/') + QFileInfo(rel).fileName());
+        if (rel.isEmpty() || dir.isEmpty() || !abs.startsWith(base + QLatin1Char('/'))
+            || !QFileInfo::exists(abs))
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+
+        QPdfDocument doc;
+        if (doc.load(abs) != QPdfDocument::Error::None)
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+
+        // 文字常被拆成「B 01」「B-01」，比较前去掉空白；同时记录每个非空白字符在原文中的下标，
+        // 用于把「压接后」的命中位置映射回 getSelectionAtIndex 需要的原始字符下标。
+        const QString kw = kwRaw;
+        QString kwSq = kw;
+        kwSq.remove(QRegularExpression(QStringLiteral("\\s+")));
+        if (kwSq.isEmpty()) return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+
+        // 收集整页所有命中位置：一份压接图里同一前缀常出现多处（描述区 + 回路图区），
+        // 只取第一处会定位到页面左上角的文字描述，错过右侧的回路图块。
+        QList<QRectF> hits;
+        int hitPage = -1;
+        for (int p = 0; p < doc.pageCount(); ++p) {
+            const QPdfSelection all = doc.getAllText(p);
+            const QString text = all.text();
+            QString sq;
+            QList<int> map;
+            for (int i = 0; i < text.size(); ++i) {
+                if (text.at(i).isSpace()) continue;
+                sq.append(text.at(i).toUpper());
+                map.append(i);
+            }
+            int from = 0;
+            while ((from = sq.indexOf(kwSq.toUpper(), from)) >= 0
+                   && from + kwSq.size() <= map.size()) {
+                const int start = map.at(from);
+                // 短选区只返回基线（高度可能为负），往后取一段得到正常矩形
+                const int maxLen = qMin(20, text.size() - start);
+                const QPdfSelection sel = doc.getSelectionAtIndex(p, start, maxLen);
+                QRectF r = sel.boundingRectangle();
+                // 短选区只给基线，boundingRectangle 高度为负；normalized() 会交换 top/bottom
+                if (r.height() < 0) r = r.normalized();
+                if (sel.isValid() && !r.isEmpty() && r.height() >= 1) {
+                    r.setWidth(qMax(r.width() * double(kwSq.size()) / double(maxLen), 4.0));
+                    hits.append(r);
+                }
+                from += kwSq.size();
+            }
+            if (!hits.isEmpty()) { hitPage = p; break; }
+        }
+        if (hits.isEmpty() || hitPage < 0)
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+
+        // 所有命中位置的并集作为定位区域；再向外扩一圈包含周围回路图。
+        QRectF hit = hits.first();
+        for (const QRectF &r : hits) hit = hit.united(r);
+
+        // 裁剪范围：压接图一页通常排 3列×5行的小格子，每格约 280×119pt；
+        // 以命中位置为中心裁一个格子大小（至少覆盖所有命中点并留少量边距），
+        // 这样放大后能看清回路细节，而不是整页缩略图。
+        const QSizeF ps = doc.pagePointSize(hitPage);
+        const double cellW = ps.width() / 3.0;
+        const double cellH = ps.height() / 5.0;
+        double cropW = qMax(cellW, hit.width() + 60.0);
+        double cropH = qMax(cellH, hit.height() + 40.0);
+        QRectF crop(hit.center().x() - cropW / 2.0, hit.center().y() - cropH / 2.0, cropW, cropH);
+        crop = crop.intersected(QRectF(QPointF(0, 0), ps));
+        if (crop.isEmpty())
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+
+        // 按 2000px 输出宽度放大渲染，红框细一些以免盖住原图
+        const double scale = qMin(8.0, 2000.0 / qMax(crop.width(), 1.0));
+        const QImage full = doc.render(hitPage,
+            QSize(qMax(1, qCeil(ps.width() * scale)), qMax(1, qCeil(ps.height() * scale))));
+        if (full.isNull())
+            return QHttpServerResponse(QHttpServerResponder::StatusCode::NotFound);
+        QImage out = full.copy(QRect(qRound(crop.x() * scale), qRound(crop.y() * scale),
+                                     qRound(crop.width() * scale), qRound(crop.height() * scale)));
+        {
+            QPainter painter(&out);
+            QColor markColor(QStringLiteral("#5FD89A"));
+            markColor.setAlpha(130);   // 浅绿虚线：虚线弱化视觉影响，但要保证看得清
+            QPen markPen(markColor, 2, Qt::DashLine);
+            painter.setPen(markPen);
+            painter.setBrush(Qt::NoBrush);
+            for (const QRectF &r : hits) {
+                const QRect mark(qRound((r.x() - crop.x()) * scale) - 4,
+                                 qRound((r.y() - crop.y()) * scale) - 4,
+                                 qCeil(r.width() * scale) + 8,
+                                 qCeil(r.height() * scale) + 8);
+                painter.drawRect(mark);
+            }
+            painter.end();
+        }
+        QByteArray png;
+        QBuffer buf(&png);
+        buf.open(QIODevice::WriteOnly);
+        out.save(&buf, "PNG");
+        return QHttpServerResponse("image/png", png);
+    });
+
     // 网页端 logo / 浏览器图标：直接输出 Qt 资源里的图片（与 PC 端同一份文件）
     m_http->route(QStringLiteral("/logo.png"), [] {
         QFile f(QStringLiteral(":/image/logo.png"));
@@ -197,7 +461,7 @@ LanHttpServer::LanHttpServer(QObject *parent) : QObject(parent)
     });
 
     // 关于页手机端下载二维码：静态图片，内容固定为
-    // http://192.168.1.16:8080/api/update/android/package
+    // http://192.168.1.233:8080/api/update/android/package
     // 图片由管理员生成后放入 res.qrc（:/image/apkqr.png）；未放入时前端显示占位提示。
     m_http->route(QStringLiteral("/apkqr.png"), [] {
         QFile f(QStringLiteral(":/image/apkqr.png"));
@@ -476,8 +740,33 @@ QHttpServerResponse LanHttpServer::handleData(const QHttpServerRequest &req)
     if (!parseBody(req, &b))
         return jsonErr(QStringLiteral("请求格式错误"));
     const QString action = b.value(QStringLiteral("action")).toString();
-    recordClient(req.remoteAddress().toString(),
-                 accountFromToken(b.value(QStringLiteral("token")).toString()), action);
+    // /api/data 同时服务三类来源，必须分开记账，否则状态栏会串台：
+    //   ① PC 客户端：带 _pc 标记 → 「客户端连接」
+    //   ② 下线机设备：cut_query + what=tasks 且只带 machineId（不带 status/batchId/planId）
+    //                 → 「下线机端连接」，不能算网页端
+    //   ③ 浏览器网页：其余情况 → 「网页端连接」
+    const QString reqIp = req.remoteAddress().toString();
+    const QString reqWhat = b.value(QStringLiteral("what")).toString();
+    const bool devicePoll = (action == QLatin1String("cut_query")
+                             && reqWhat == QLatin1String("tasks")
+                             && b.contains(QStringLiteral("machineId"))
+                             && !b.contains(QStringLiteral("status"))
+                             && !b.contains(QStringLiteral("batchId"))
+                             && !b.contains(QStringLiteral("planId")));
+    if (b.value(QStringLiteral("_pc")).toInt() != 0) {
+        recordClient(reqIp, accountFromToken(b.value(QStringLiteral("token")).toString()), action);
+    } else if (devicePoll) {
+        // 设备轮询按 machineId 反查机台名；查不到时传空，保留上次认证写入的「设备:机台名」
+        QString devAccount;
+        const int mid = b.value(QStringLiteral("machineId")).toInt();
+        if (mid > 0) {
+            for (const CutMachine &m : DatabaseManager::instance().cutMachines())
+                if (m.id == mid) { devAccount = QStringLiteral("设备:%1").arg(m.name); break; }
+        }
+        recordClient(reqIp, devAccount, action);
+    } else {
+        recordWebClient(reqIp);
+    }
     DatabaseManager &db = DatabaseManager::instance();
     QJsonObject extra;
 
@@ -673,11 +962,160 @@ QHttpServerResponse LanHttpServer::handleData(const QHttpServerRequest &req)
         } else if (what == QLatin1String("rules")) {
             for (const CutRule &x : db.cutRules()) arr.append(x.toJson());
         } else if (what == QLatin1String("tasks")) {
-            for (const CutTask &x : db.cutTasks(b.value(QStringLiteral("batchId")).toInt(),
-                                               b.value(QStringLiteral("machineId")).toInt(),
-                                               b.value(QStringLiteral("status")).toString(),
-                                               nullptr, b.value(QStringLiteral("planId")).toInt()))
-                arr.append(x.toJson());
+            // 设备端 _ApiTasks 只带 machineId（不带 status/batchId/planId）：
+            // 按任务组优先级只返回该机台当前应做的组，A 没做完不会看到 B。
+            // PC 端远程查询带 status/batchId/planId 字段，仍走原逻辑看全部组。
+            const bool deviceStyleRequest = b.contains(QStringLiteral("machineId"))
+                && !b.contains(QStringLiteral("status"))
+                && !b.contains(QStringLiteral("batchId"))
+                && !b.contains(QStringLiteral("planId"));
+            const QList<CutTask> list = deviceStyleRequest
+                ? db.cutDeviceTasks(b.value(QStringLiteral("machineId")).toInt())
+                : db.cutTasks(b.value(QStringLiteral("batchId")).toInt(),
+                              b.value(QStringLiteral("machineId")).toInt(),
+                              b.value(QStringLiteral("status")).toString(),
+                              nullptr, b.value(QStringLiteral("planId")).toInt());
+            for (const CutTask &x : list) arr.append(x.toJson());
+        } else if (what == QLatin1String("print_logs")) {
+            // 标签打印记录：客户端「设置 → 打印记录」只读查询，服务端算三段式任务号
+            const QString kw = b.value(QStringLiteral("kw")).toString().trimmed();
+            const int plimit = b.value(QStringLiteral("limit")).toInt(1000);
+            for (const CutPrintLog &p : db.cutPrintLogs(kw, plimit)) arr.append(p.toJson());
+            extra[QStringLiteral("items")] = arr;
+            return jsonOk(extra);
+        } else if (what == QLatin1String("workload")) {
+            const QString sd = b.value(QStringLiteral("startDate")).toString();
+            const QString ed = b.value(QStringLiteral("endDate")).toString();
+            const bool byOp = b.value(QStringLiteral("byOperator")).toBool();
+            for (const CutWorkloadRow &w : db.cutWorkload(sd, ed, byOp))
+                arr.append(w.toJson());
+            extra[QStringLiteral("items")] = arr;
+            return jsonOk(extra);
+        } else if (what == QLatin1String("crimp_drawings")) {
+            for (const CrimpDrawing &d : db.cutCrimpDrawings(b.value(QStringLiteral("model")).toString()))
+                arr.append(d.toJson());
+            extra[QStringLiteral("items")] = arr;
+            return jsonOk(extra);
+        } else if (what == QLatin1String("crimp_progress")) {
+            // 压接进度：按型号 + 回路前缀查任务组 A/B/C/D 的任务
+            const QString model = b.value(QStringLiteral("model")).toString().trimmed();
+            const QString prefix = b.value(QStringLiteral("prefix")).toString().trimmed().toUpper();
+            // 型号可选：只填前缀时列出所有线束型号中匹配该前缀的分支，
+            // 便于员工先看出「哪个型号有 B01」。
+            if (prefix.isEmpty()) {
+                extra[QStringLiteral("items")] = arr;
+                return jsonOk(extra);
+            }
+            const QList<CutTask> all = db.cutTasks(0, 0, QStringLiteral("all"));
+            for (const CutTask &t : all) {
+                if (!model.isEmpty() && !t.planName.contains(model, Qt::CaseInsensitive)
+                    && !t.batchName.contains(model, Qt::CaseInsensitive)) continue;
+                if (!t.circuit.trimmed().toUpper().startsWith(prefix)) continue;
+                arr.append(t.toJson());
+            }
+            extra[QStringLiteral("items")] = arr;
+            return jsonOk(extra);
+        } else if (what == QLatin1String("crimp_plans")) {
+            // 压接页首屏数据：按线束计划（型号 / 计划时间）分组，组内是全部回路。
+            // 派工中的计划带进度（待生产/进行中/已完成 + 机台/操作员/完成时间），
+            // 历史计划只给回路清单用于查图，不带进度。
+            const QList<CutPlan> plans = db.cutPlans();
+            const QList<CutTask> allTasks = db.cutTasks(0, 0, QStringLiteral("all"));
+            // planId → (回路大写作 key → 该回路汇总任务)
+            QHash<int, QMap<QString, QJsonObject>> byPlan;
+            // 计划任务总数/已完成数，用于判断「派工中但已全部完成」→ 历史计划
+            QHash<int, int> taskTotalByPlan, taskDoneByPlan;
+            for (const CutTask &t : allTasks) {
+                if (t.planId > 0) {
+                    ++taskTotalByPlan[t.planId];
+                    if (t.status == 3) ++taskDoneByPlan[t.planId];
+                }
+                const QString ck = t.circuit.trimmed().toUpper();
+                if (ck.isEmpty()) continue;
+                QMap<QString, QJsonObject> &m = byPlan[t.planId];
+                if (m.contains(ck)) {
+                    QJsonObject o = m.value(ck);
+                    o[QStringLiteral("count")] = o.value(QStringLiteral("count")).toInt() + 1;
+                    // 同一回路多条任务时取最靠后的状态展示
+                    if (t.status > o.value(QStringLiteral("status")).toInt()) {
+                        o[QStringLiteral("status")] = t.status;
+                        o[QStringLiteral("statusText")] = CutTask::statusText(t.status);
+                        o[QStringLiteral("machineId")] = t.machineId;
+                        o[QStringLiteral("operator")] = t.operName;
+                        o[QStringLiteral("finishedAt")] = t.finishedAt;
+                    }
+                    // 明细字段取第一条任务即可（同一回路的截面/端子等来自同一条 cut_item）
+                    for (const QString &key : { QStringLiteral("section"), QStringLiteral("color"),
+                         QStringLiteral("wireLength"), QStringLiteral("terminalLeft"),
+                         QStringLiteral("terminalRight"), QStringLiteral("workLeft"),
+                         QStringLiteral("workRight"), QStringLiteral("material") }) {
+                        if (!o.contains(key)) o[key] = t.toJson().value(key);
+                    }
+                    m[ck] = o;
+                } else {
+                    QJsonObject o = t.toJson();   // 带出截面/颜色/长度/端子/压前作业等明细
+                    o[QStringLiteral("circuit")] = t.circuit.trimmed();
+                    o[QStringLiteral("status")] = t.status;
+                    o[QStringLiteral("statusText")] = CutTask::statusText(t.status);
+                    o[QStringLiteral("machineId")] = t.machineId;
+                    o[QStringLiteral("operator")] = t.operName;
+                    o[QStringLiteral("finishedAt")] = t.finishedAt;
+                    o[QStringLiteral("count")] = 1;
+                    m[ck] = o;
+                }
+            }
+            for (const CutPlan &p : plans) {
+                QJsonObject o = p.toJson();
+                o[QStringLiteral("label")] = p.label();
+                QJsonArray cs;
+                int done = 0, total = 0;
+                const QMap<QString, QJsonObject> m = byPlan.value(p.id);
+                if (!m.isEmpty()) {
+                    for (auto it = m.constBegin(); it != m.constEnd(); ++it) {
+                        if (cs.size() >= 1000) break;   // 单计划回路过多时截断，避免网页卡顿
+                        const int st = it.value().value(QStringLiteral("status")).toInt();
+                        cs.append(it.value());
+                        ++total;
+                        if (st == 3) ++done;
+                    }
+                } else if (p.harnessId > 0) {
+                    // 从未派工/已撤回的历史计划：回路取线束母版明细（按导入顺序），不带进度
+                    QHash<QString, bool> seen;
+                    for (const CutItem &it : db.cutItems(p.harnessId)) {
+                        if (cs.size() >= 1000) break;
+                        const QString c = it.circuit.trimmed();
+                        if (c.isEmpty() || seen.contains(c.toUpper())) continue;
+                        seen[c.toUpper()] = true;
+                        QJsonObject cj = it.toJson();
+                        cj[QStringLiteral("circuit")] = c;
+                        cj[QStringLiteral("status")] = -1;
+                        cj[QStringLiteral("statusText")] = QStringLiteral("未派工");
+                        cs.append(cj);
+                        ++total;
+                    }
+                }
+                if (cs.isEmpty()) continue;   // 没有任何回路明细的空计划不在压接页展示
+                // 派工中判定与 PC 端「历史计划」页保持一致：
+                //   计划处于派工中（cut_plan.dispatching）且任务未全部完成 → 派工中；
+                //   撤回派工后任务全部回到 status=0，或任务已全部完成 → 历史计划，不再展示进度
+                const int planTasks = taskTotalByPlan.value(p.id, 0);
+                const int planDoneTasks = taskDoneByPlan.value(p.id, 0);
+                const bool finished = (planTasks > 0 && planDoneTasks == planTasks);
+                const bool active = (p.dispatching != 0) && !finished;
+                // 网页端压接页分三组：active 派工中（未完成）、pending 待派工（未派工且未完成）、
+                // history 历史计划（任务全部完成，无论派工中是否勾过）。
+                const QString category = finished ? QStringLiteral("history")
+                    : (active ? QStringLiteral("active") : QStringLiteral("pending"));
+                o[QStringLiteral("category")] = category;
+                o[QStringLiteral("circuits")] = cs;
+                o[QStringLiteral("circuitCount")] = total;
+                o[QStringLiteral("doneCount")] = done;
+                o[QStringLiteral("dispatching")] = active ? 1 : 0;
+                o[QStringLiteral("hasProgress")] = active;
+                arr.append(o);
+            }
+            extra[QStringLiteral("items")] = arr;
+            return jsonOk(extra);
         } else if (what == QLatin1String("preview_dispatch")) {
             QList<CutTask> preview;
             int fixed = 0, balanced = 0;
@@ -706,11 +1144,15 @@ QHttpServerResponse LanHttpServer::handleData(const QHttpServerRequest &req)
                 enabledFields = CutRule::allFields();
             }
             if (!db.cutPlanDispatchPreview(&preview, &fixed, &balanced, &previewErr,
-                                           allowed, enabledFields))
+                                           allowed, enabledFields,
+                                           b.value(QStringLiteral("groupByMaterial")).toBool(true),
+                                           b.value(QStringLiteral("group")).toString().trimmed().toUpper()))
                 return jsonErr(previewErr.isEmpty() ? QStringLiteral("多计划分配预览失败") : previewErr);
             for (const CutTask &x : preview) arr.append(x.toJson());
             extra[QStringLiteral("fixedCount")] = fixed;
             extra[QStringLiteral("balancedCount")] = balanced;
+        } else if (what == QLatin1String("cut_code_separators")) {
+            extra[QStringLiteral("separators")] = db.cutCodeSeparators();
         }
         extra[QStringLiteral("items")] = arr;
         return jsonOk(extra);
@@ -731,9 +1173,14 @@ QHttpServerResponse LanHttpServer::handleData(const QHttpServerRequest &req)
     if (action == QLatin1String("list_op_logs")) {
         const QDateTime since = QDateTime::fromString(
             b.value(QStringLiteral("since")).toString(), Qt::ISODate);
+        const QString kw = b.value(QStringLiteral("kw")).toString().trimmed();
+        const int limit = b.value(QStringLiteral("limit")).toInt(1000);
         QJsonArray arr;
-        const QList<OpLog> logs = db.opLogs(since.isValid()
-            ? since : QDateTime::currentDateTime().addDays(-7));
+        // 有关键字时查全表，忽略近一周与 1000 条限制
+        const QDateTime effectiveSince = kw.isEmpty()
+            ? (since.isValid() ? since : QDateTime::currentDateTime().addDays(-7))
+            : QDateTime();
+        const QList<OpLog> logs = db.opLogs(effectiveSince, kw, limit);
         for (const OpLog &l : logs) {
             QJsonObject o;
             o[QStringLiteral("id")] = l.id;
@@ -1009,6 +1456,33 @@ QHttpServerResponse LanHttpServer::handleWrite(const QHttpServerRequest &req)
                 return jsonErr(err.isEmpty() ? QStringLiteral("设置计划数量失败") : err);
             return jsonOk();
         }
+        if (op == QLatin1String("crimp_upload")) {
+            const QByteArray data = QByteArray::fromBase64(
+                b.value(QStringLiteral("data")).toString().toLatin1());
+            const int id = db.cutSaveCrimpDrawing(b.value(QStringLiteral("model")).toString(),
+                                                  b.value(QStringLiteral("name")).toString(),
+                                                  data, &err);
+            if (id < 0) return jsonErr(err.isEmpty() ? QStringLiteral("上传压接图失败") : err);
+            QJsonObject res; res[QStringLiteral("id")] = id;
+            return jsonOk(res);
+        }
+        if (op == QLatin1String("crimp_delete")) {
+            if (!db.cutDeleteCrimpDrawing(b.value(QStringLiteral("id")).toInt(), &err))
+                return jsonErr(err.isEmpty() ? QStringLiteral("删除压接图失败") : err);
+            return jsonOk();
+        }
+        if (op == QLatin1String("set_plan_group")) {
+            if (!db.cutSetPlanGroup(b.value(QStringLiteral("planId")).toInt(),
+                                    b.value(QStringLiteral("group")).toString(), &err))
+                return jsonErr(err.isEmpty() ? QStringLiteral("调整任务组失败") : err);
+            return jsonOk();
+        }
+        if (op == QLatin1String("promote_task_group")) {
+            if (!db.cutPromoteTaskGroup(b.value(QStringLiteral("from")).toString(),
+                                        b.value(QStringLiteral("to")).toString(), &err))
+                return jsonErr(err.isEmpty() ? QStringLiteral("提高任务组优先级失败") : err);
+            return jsonOk();
+        }
         if (op == QLatin1String("commit_plan_dispatch")) {
             QList<CutAssign> assigns;
             for (const QJsonValue &v : b.value(QStringLiteral("assigns")).toArray())
@@ -1016,6 +1490,15 @@ QHttpServerResponse LanHttpServer::handleWrite(const QHttpServerRequest &req)
             if (!db.cutCommitPlanDispatch(assigns, &err))
                 return jsonErr(err.isEmpty() ? QStringLiteral("多计划派工失败") : err);
             return jsonOk();
+        }
+        if (op == QLatin1String("rollback_plan_dispatch")) {
+            QList<int> planIds;
+            for (const QJsonValue &v : b.value(QStringLiteral("planIds")).toArray())
+                planIds << v.toInt();
+            const int n = db.cutRollbackPlanDispatch(planIds, &err);
+            if (!err.isEmpty() && n == 0) return jsonErr(err);
+            QJsonObject res; res[QStringLiteral("count")] = n;
+            return jsonOk(res);
         }
         if (op == QLatin1String("save_machine")) {
             CutMachine m = CutMachine::fromJson(b);
@@ -1034,6 +1517,11 @@ QHttpServerResponse LanHttpServer::handleWrite(const QHttpServerRequest &req)
         if (op == QLatin1String("delete_rule")) {
             if (!db.cutDeleteRule(b.value(QStringLiteral("id")).toInt(-1), &err))
                 return jsonErr(err.isEmpty() ? QStringLiteral("派单规则删除失败") : err);
+            return jsonOk();
+        }
+        if (op == QLatin1String("set_code_separators")) {
+            if (!db.setCutCodeSeparators(b.value(QStringLiteral("separators")).toString(), &err))
+                return jsonErr(err.isEmpty() ? QStringLiteral("分隔词保存失败") : err);
             return jsonOk();
         }
         if (op == QLatin1String("dispatch")) {
@@ -1422,6 +1910,7 @@ QHttpServerResponse LanHttpServer::handleUpdateInfo(const QHttpServerRequest &re
     o[QStringLiteral("uploaded_at")] = info.uploadedAt;
     o[QStringLiteral("changelog")] = info.changeLog;
     o[QStringLiteral("changelog_web")] = info.webChangeLog;
+    o[QStringLiteral("history")] = info.history;
     return jsonOk(o);
 }
 
@@ -1577,7 +2066,12 @@ QHttpServerResponse LanHttpServer::handleUpdateUpload(const QHttpServerRequest &
 // 文件名可能含中文：filename 给纯 ASCII 回退，filename* 按 RFC 5987 传 UTF-8。
 static QByteArray attachmentDisposition(const QString &path)
 {
-    QString name = QFileInfo(path).fileName();
+    return attachmentDispositionWithName(QFileInfo(path).fileName());
+}
+
+// 直接用给定文件名构造 Content-Disposition（RFC 5987 编码中文）
+static QByteArray attachmentDispositionWithName(QString name)
+{
     name.remove(QLatin1Char('\r')).remove(QLatin1Char('\n'));
     name.replace(QLatin1Char('"'), QLatin1String("'"));
     name.replace(QLatin1Char('\\'), QLatin1String("_"));
@@ -1619,6 +2113,7 @@ QHttpServerResponse LanHttpServer::handleAndroidInfo() const
     o[QStringLiteral("size")] = info.size;
     o[QStringLiteral("uploaded_at")] = info.uploadedAt;
     o[QStringLiteral("changelog")] = info.changeLog;
+    o[QStringLiteral("history")] = info.history;
     return jsonOk(o);
 }
 
@@ -1651,6 +2146,7 @@ QHttpServerResponse LanHttpServer::handleDeviceInfo(const QHttpServerRequest &re
     o[QStringLiteral("size")] = info.size;
     o[QStringLiteral("uploaded_at")] = info.uploadedAt;
     o[QStringLiteral("changelog")] = info.changeLog;
+    o[QStringLiteral("history")] = info.history;
     return jsonOk(o);
 }
 
@@ -1745,12 +2241,17 @@ void LanHttpServer::recordClient(const QString &ip, const QString &account, cons
     fields[QStringLiteral("IP")] = k;
     fields[QStringLiteral("账号/设备")] = account.isEmpty() ? QStringLiteral("（未登录）") : account;
     fields[QStringLiteral("动作")] = action;
-    fields[QStringLiteral("状态")] = account.startsWith(QStringLiteral("设备:"))
-        ? QStringLiteral("下线机设备 %1 已连接").arg(k)
+    // 有设备名/账号时只写名称，不写 IP；确实拿不到名称才回退到 IP
+    const bool isDevice = account.startsWith(QStringLiteral("设备:"));
+    const QString devName = isDevice ? account.mid(3).trimmed() : QString();
+    fields[QStringLiteral("状态")] = isDevice
+        ? (devName.isEmpty()
+            ? QStringLiteral("下线机设备 %1 已连接").arg(k)
+            : QStringLiteral("下线机 %1 已连接").arg(devName))
         : account.isEmpty()
             ? QStringLiteral("客户端 %1 已连接（未登录）").arg(k)
-            : QStringLiteral("客户端 %1 已连接，用户 %2 已登录").arg(k, account);
-    if (account.startsWith(QStringLiteral("设备:")))
+            : QStringLiteral("客户端 %1 已连接").arg(account);
+    if (isDevice)
         logDailyOp(QStringLiteral("下线机端连接"), QStringLiteral("下线机设备端"),
                    QStringLiteral("系统"), fields);
     else
@@ -2072,16 +2573,23 @@ section{flex:1;min-height:0;display:flex;flex-direction:column}
 .hd .logo:hover,.hd .brand:hover{opacity:.82}
 /* 关于页：隐藏入口（点页头 logo / 标题），不出现在导航里 */
 #pageAbout{overflow:auto;padding:26px 30px}
+.page-opt{display:inline-flex;align-items:center;gap:6px;margin:0 18px 8px 0;font-size:13px;cursor:pointer}
+.page-opt input{width:15px;height:15px;accent-color:#43CF7C;cursor:pointer}
+.page-opt-hint{font-size:12px;color:#43CF7C;margin-top:4px}
 .about-wrap{max-width:1240px;margin:0 auto;display:grid;grid-template-columns:minmax(0,1.35fr) minmax(320px,0.75fr);gap:16px;align-items:start}
 .about-left{display:flex;flex-direction:column;gap:16px;min-width:0}
 .about-card{background:#22293C;border:1px solid rgba(255,255,255,.07);border-radius:12px;padding:20px 22px;box-shadow:0 8px 24px rgba(0,0,0,.18)}
-.about-logs{background:#20283A;border-color:rgba(67,207,124,.24)}
+.about-logs{background:#20283A;border-color:rgba(67,207,124,.24);max-height:calc(100vh - 60px);overflow:auto;position:sticky;top:4px}
 .log-item{border-top:1px solid rgba(255,255,255,.07);padding:12px 0}
 .log-item:first-of-type{border-top:none;padding-top:4px}
 .log-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px}
 .log-name{font-size:13px;color:#43CF7C;font-weight:bold}
-.log-date{font-size:11px;color:rgba(255,255,255,.45)}
-.log-body{font-size:12.5px;line-height:1.75;color:rgba(255,255,255,.78);white-space:pre-wrap;word-break:break-word}
+.log-date{font-size:11px;color:rgba(255,255,255,.45);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.log-ver{color:rgba(255,255,255,.62)}
+.log-badge{background:rgba(67,207,124,.16);color:#43CF7C;border-radius:6px;padding:1px 6px;font-size:10px}
+.log-entry{border-top:1px dashed rgba(255,255,255,.08);padding:9px 0}
+.log-entry:first-child{border-top:none;padding-top:2px}
+.log-body{font-size:12.5px;line-height:1.75;color:rgba(255,255,255,.78);white-space:pre-wrap;word-break:break-word;margin-top:4px}
 .log-empty{color:rgba(255,255,255,.38);font-size:12px}
 .about-card h2{margin:0 0 12px;font-size:16px;color:#43CF7C}
 .about-card h3{margin:0 0 10px;font-size:14px;color:#fff}
@@ -2202,6 +2710,108 @@ button.sort-reset.on{background:rgba(67,207,124,.18);color:#8ef0bb}
 .ctip .s{color:rgba(255,255,255,.62);font-size:11px;margin-top:6px;white-space:nowrap}
 .ctip .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;vertical-align:middle}
 @media(max-width:900px){.stock-wrap{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) minmax(0,1fr)}main{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) minmax(0,1fr)}.kpis{grid-template-columns:repeat(2,1fr)}}
+/* 压接页：左侧回路前缀分支进度，右侧在线查看压接图 PDF */
+.crimp-tree{padding:8px 10px;overflow:auto}
+.crimp-cat{border:1px solid rgba(255,255,255,.08);border-radius:10px;margin-bottom:10px;background:rgba(255,255,255,.02)}
+.crimp-cat-head{display:flex;align-items:center;gap:8px;padding:9px 12px;cursor:pointer;flex-wrap:wrap}
+.crimp-cat-head:hover{background:rgba(255,255,255,.045);border-radius:10px}
+.crimp-cat-title{font-weight:bold;font-size:13px;color:#43CF7C}
+.crimp-cat .caret{color:rgba(255,255,255,.45);font-size:11px;transition:transform .15s;display:inline-block}
+.crimp-cat.open>.crimp-cat-head>.caret{transform:rotate(90deg)}
+.crimp-cat-body{display:none;padding:0 8px 2px}
+.crimp-cat.open>.crimp-cat-body{display:block}
+.crimp-plan{border:1px solid rgba(255,255,255,.08);border-radius:10px;margin-bottom:8px;background:rgba(255,255,255,.02)}
+.crimp-plan-head{display:flex;align-items:center;gap:8px;padding:9px 12px;cursor:pointer;flex-wrap:wrap}
+.crimp-plan-head:hover{background:rgba(255,255,255,.045);border-radius:10px}
+.crimp-plan-title{font-weight:600;font-size:13px}
+.crimp-plan-meta{color:rgba(255,255,255,.5);font-size:12px}
+.crimp-plan .caret,.crimp-prefix .caret{color:rgba(255,255,255,.45);font-size:11px;transition:transform .15s;display:inline-block}
+.crimp-plan.open>.crimp-plan-head>.caret,.crimp-prefix.open>.crimp-prefix-head>.caret{transform:rotate(90deg)}
+.crimp-circles{display:none;padding:0 10px 10px 24px}
+.crimp-plan.open>.crimp-circles{display:block}
+.crimp-prefix{border:1px solid rgba(255,255,255,.07);border-radius:8px;margin:4px 0;background:rgba(255,255,255,.018)}
+.crimp-prefix-head{display:flex;align-items:center;gap:8px;padding:6px 9px;cursor:pointer;flex-wrap:wrap}
+.crimp-prefix-head:hover{background:rgba(255,255,255,.04);border-radius:8px}
+.crimp-prefix-title{font-family:Consolas,monospace;font-weight:600;font-size:12px}
+.crimp-prefix-circles,.crimp-direct-circles{display:none;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:2px 12px}
+.crimp-prefix.open>.crimp-prefix-circles{display:grid;padding:2px 8px 8px 28px}
+.crimp-direct-circles{display:grid;padding:2px 0}
+.crimp-circle{display:flex;align-items:center;gap:8px;padding:3px 6px;border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap;overflow:hidden}
+.crimp-circle:hover{background:rgba(96,165,250,.14)}
+.crimp-circle .c{font-family:Consolas,monospace}
+.crimp-tag{font-size:11px;padding:1px 6px;border-radius:999px;background:rgba(255,255,255,.08);color:rgba(255,255,255,.7)}
+.crimp-tag.done{background:rgba(52,211,153,.18);color:#8ef0bb}
+.crimp-tag.doing{background:rgba(96,165,250,.2);color:#9dd0ff}
+.crimp-tag.wait{background:rgba(251,191,36,.16);color:#f5d68a}
+.crimp-empty{padding:36px;text-align:center;color:rgba(255,255,255,.45)}
+.crimp-pdf{width:100%;height:100%;border:none;background:#fff;border-radius:6px}
+.crimp-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+.crimp-locate{display:block;max-width:100%;height:auto;background:#fff;border-radius:6px;cursor:zoom-in}
+#crimpPdfSel{max-width:220px}
+#pageCrimp .panel-head{gap:8px}
+.crimp-btn{background:#43CF7C;color:#0B1F14;border:none;border-radius:8px;padding:5px 12px;font-size:12px;font-weight:bold;cursor:pointer;white-space:nowrap}
+.crimp-btn:hover{filter:brightness(1.08)}
+#crimpDetail .detail-title{font-weight:bold;color:#43CF7C;margin-bottom:8px;font-size:12.5px}
+#crimpDetail .detail-card{border:1px solid rgba(255,255,255,.07);border-radius:8px;padding:6px 9px;margin-bottom:6px;background:rgba(0,0,0,.12);font-size:12px}
+#crimpDetail .detail-card.done{color:#8ef0bb}
+#crimpDetail .detail-card.doing{color:#9dd0ff}
+#crimpDetail .detail-card.wait{color:#f5d68a}
+#crimpDetail .detail-card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px}
+#crimpDetail .detail-circuit{font-weight:bold;font-size:13px}
+#crimpDetail .detail-machine{color:rgba(255,255,255,.75)}
+#crimpDetail .detail-card-body{display:flex;flex-wrap:wrap;gap:3px 10px;line-height:1.55;word-break:break-all}
+#crimpDetail .detail-field{color:rgba(255,255,255,.82)}
+#crimpDetail .detail-field b{color:rgba(255,255,255,.5);font-weight:normal;margin-right:4px}
+/* 项目只读状态页 */
+#pageLanding{overflow:auto;padding:0 16px 16px}
+/* 项目落地页：最左落地项目列表，中间状态/评审，右侧完整项目资料树；窄屏自动退回单栏 */
+.land-wrap{width:100%;max-width:1600px;margin:0 auto;box-sizing:border-box;
+ display:grid;grid-template-columns:220px minmax(0,1fr) minmax(360px,38%);gap:12px;align-items:start}
+.land-head{grid-column:1/-1;background:#22293C;border:1px solid rgba(255,255,255,.07);
+ border-radius:12px;padding:12px 14px}
+.land-col{display:flex;flex-direction:column;gap:12px;min-width:0}
+.land-col-projects{position:sticky;top:8px;max-height:calc(100vh - 90px);overflow:auto}
+.land-col-right{min-width:0}
+.land-project-item{padding:9px 10px;border-radius:8px;margin-bottom:6px;cursor:pointer;
+ background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.07)}
+.land-project-item:hover{background:rgba(67,207,124,.10);border-color:rgba(67,207,124,.35)}
+.land-project-item.active{background:rgba(67,207,124,.16);border-color:#43CF7C}
+.land-project-name{font-weight:bold;font-size:13px;color:#E6EDF5;word-break:break-word}
+.land-project-meta{font-size:11px;color:rgba(255,255,255,.45);margin-top:3px}
+.land-project-status{font-size:11px;color:#8ef0bb;margin-top:3px}
+@media(max-width:1100px){.land-wrap{grid-template-columns:1fr}
+ .land-col-projects{position:static;max-height:none;overflow:visible}}
+.land-title{font-size:18px;font-weight:bold}
+.land-sub{color:rgba(255,255,255,.5);font-size:12px;margin-top:4px;line-height:1.8}
+.land-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
+.land-card{background:#22293C;border:1px solid rgba(255,255,255,.07);border-radius:12px;padding:12px 14px}
+.land-card .lab{color:rgba(255,255,255,.5);font-size:12px}
+.land-card .val{font-size:16px;font-weight:bold;margin-top:6px;word-break:break-word}
+.land-card .val.ok{color:#8ef0bb}.land-card .val.warn{color:#E5C07B}.land-card .val.bad{color:#ff9aa3}
+.land-panel{background:#22293C;border:1px solid rgba(255,255,255,.07);border-radius:12px;overflow:hidden}
+.land-panel .panel-head{padding:10px 14px;font-weight:bold;border-bottom:1px solid rgba(255,255,255,.08)}
+.land-panel .panel-body{padding:8px 12px;overflow:auto}
+#pageLanding table{font-size:13px}
+#pageLanding th,#pageLanding td{white-space:normal;vertical-align:top}
+.land-rich{font-size:13px;line-height:1.8;color:rgba(255,255,255,.82);padding:8px 2px}
+.land-rich img{max-width:100%;border-radius:4px;background:#fff}
+.land-muted{color:rgba(255,255,255,.45);font-size:12px}
+/* 项目资料树：按原目录结构分组，全部只读 */
+.land-tree details{background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.07);
+ border-radius:8px;margin-bottom:6px}
+.land-tree summary{cursor:pointer;padding:9px 12px;font-weight:bold;color:#8ef0bb;list-style:none}
+.land-tree summary::-webkit-details-marker{display:none}
+.land-tree summary:before{content:"▸ ";color:#43CF7C}
+.land-tree details[open]>summary:before{content:"▾ "}
+.land-tree .land-node{padding:0 12px 10px 24px}
+.land-tree .land-sub{border-left:1px solid rgba(255,255,255,.1);padding-left:12px;margin-top:8px}
+.land-tree .land-sub-title{color:#43CF7C;font-size:12px;margin-bottom:2px}
+.land-tree .land-item{padding:6px 0;border-bottom:1px dashed rgba(255,255,255,.06);
+ font-size:13px;line-height:1.7}
+.land-tree .land-item:last-child{border-bottom:none}
+.land-tree .land-tag{display:inline-block;background:rgba(67,207,124,.16);color:#8ef0bb;
+ border-radius:5px;padding:0 6px;font-size:11px;margin-left:6px}
+.land-tree .land-tag.off{background:rgba(255,255,255,.08);color:rgba(255,255,255,.5)}
 </style></head>
 <body>
 <div class="ovl" id="ovl" onclick="this.style.display='none'"><img src="" alt=""></div>
@@ -2211,6 +2821,8 @@ button.sort-reset.on{background:rgba(67,207,124,.18);color:#8ef0bb}
   <nav class="nav">
     <div id="navQuery" class="on" onclick="go('query')">查询</div>
     <div id="navStock" onclick="go('stock')">库存</div>
+    <div id="navCrimp" onclick="go('crimp')">压接</div>
+    <div id="navLanding" onclick="go('landing')">项目</div>
   </nav>
   <span class="hd-tip">只读</span>
 </header>
@@ -2246,6 +2858,43 @@ button.sort-reset.on{background:rgba(67,207,124,.18);color:#8ef0bb}
     </div>
   </div>
 </section>
+<section id="pageCrimp" hidden>
+  <div class="bar">
+    <input id="crimpModel" list="crimpModelList" placeholder="线束型号（可留空）" size="30">
+    <datalist id="crimpModelList"></datalist>
+    <input id="crimpPrefix" placeholder="回路或前缀，如 B01" size="16">
+    <button onclick="renderCrimpTree()">筛 选</button>
+    <button onclick="refreshCrimpStatus()">刷 新</button>
+    <span class="muted" id="crimpHint">按线束计划列出全部回路；输入回路/前缀筛选并自动定位 PDF</span>
+  </div>
+  <div class="stock-wrap">
+    <div class="panel stock-left">
+      <div class="panel-head"><span>线束计划 / 回路 <span class="badge" id="crimpBadge"></span></span>
+        <span class="muted" id="crimpCount"></span></div>
+      <div class="panel-body crimp-tree" id="crimpTree"></div>
+    </div>
+    <div class="panel stock-right" style="display:flex;flex-direction:column;padding:0">
+      <div class="panel-head"><span>压接图 PDF</span>
+        <span class="head-tools">
+          <select id="crimpPdfSel" onchange="onCrimpPdfChange()"><option value="">选择压接图…</option></select>
+          <button class="crimp-btn" onclick="openCrimpPdfNewWindow()">新窗口打开</button>
+        </span></div>
+      <div id="crimpPdfBody" style="padding:10px;flex:1;min-height:0;overflow:auto">
+        <div class="empty">选择左侧线束计划或回路<br>自动打开对应压接图并定位</div>
+      </div>
+      <div id="crimpDetail" style="flex:none;border-top:1px solid rgba(255,255,255,.08);padding:10px 12px;height:42%;overflow:auto">
+        <div class="muted">点击左侧前缀或回路，这里显示下线明细</div>
+      </div>
+    </div>
+  </div>
+</section>
+<section id="pageLanding" hidden>
+  <div class="bar">
+    <button onclick="loadLanding()">刷 新</button>
+    <span class="muted">项目 / 量产导入状态：本页只读，状态由技术部在 PC 端发布，无在线评审或审批入口</span>
+  </div>
+  <div class="land-wrap" id="landingBody"><div class="empty">正在加载项目状态…</div></div>
+</section>
 <!-- 隐藏的关于页：只能从页头 logo / 标题进入，导航中不出现 -->
 <section id="pageAbout" hidden>
  <div class="about-wrap">
@@ -2267,12 +2916,25 @@ button.sort-reset.on{background:rgba(67,207,124,.18);color:#8ef0bb}
     <li>「查询」页：按分类浏览，输入型号 / 物料编码 / 名称搜索，可按下发图 / 会签图筛选图纸。</li>
     <li>点击左侧任意一行，右侧显示产品详情、更改记录与图纸；点击图纸可放大预览。</li>
     <li>「库存」页：查看最新数量、今日 / 周 / 月 / 年用量与库存预警；点击表头切换升序 / 降序，点产品看趋势图与用量统计。</li>
+    <li>「压接」页：输入回路前缀（如 B01，型号可留空）查看各线束型号下分支是否完成及完成机台；右侧在线查看压接图 PDF。</li>
+    <li>「项目」页：只读查看项目状态、评审结论、生产 / 采购 / 质量放行状态，以及全部项目资料——BOM、按零件号的采购图纸与示意图、产品图纸、作业指导书、更改记录、产品评审记录及会后照片；所有内容由技术部在 PC 端维护。</li>
     <li>图表把鼠标移到某一列，即可查看该日期的结存、用量与入库数据。</li>
     <li>本网页为只读查询，数据由服务器主机统一维护；手机端无服务器时也可离线查看，有服务器时同步。</li>
    </ul>
   </div>
 
-  <!-- ③ 客户端下载 -->
+  <!-- ③ 页面显示设置：勾选框控制导航页，设置存在本浏览器 localStorage -->
+  <div class="about-card">
+   <h2>页面显示设置</h2>
+   <p class="muted" style="margin:0 0 10px;font-size:12px">勾选需要显示的页面，设置保存在本浏览器（每台电脑可单独设置）。至少保留一个页面。</p>
+   <label class="page-opt"><input type="checkbox" id="optQuery" checked onchange="savePagePrefs()"> 图纸查询</label>
+   <label class="page-opt"><input type="checkbox" id="optStock" checked onchange="savePagePrefs()"> 库存查询</label>
+   <label class="page-opt"><input type="checkbox" id="optCrimp" checked onchange="savePagePrefs()"> 线束压接</label>
+   <label class="page-opt"><input type="checkbox" id="optLanding" checked onchange="savePagePrefs()"> 项目</label>
+   <div class="page-opt-hint" id="pagePrefsHint">当前显示：全部页面</div>
+  </div>
+
+  <!-- ④ 客户端下载 -->
   <div class="about-card">
    <h2>客户端下载（服务器当前版本）</h2>
    <div class="about-grid">
@@ -2354,24 +3016,24 @@ button.sort-reset.on{background:rgba(67,207,124,.18);color:#8ef0bb}
       自更新：build_stamp 识别同日重编，校验 HTTP 200 / 文件大小 / PE 头后提权覆盖</p>
   </div>
   </div>
-  <!-- 右侧：用户上传安装包时填写的更新日志（PC / 网页 / 手机 / 下线机） -->
+  <!-- 右侧：用户上传安装包时填写的更新日志（PC / 网页 / 手机 / 下线机，含全部历史） -->
   <div class="about-card about-logs">
-   <h2>版本更新日志</h2>
+   <h2>版本更新日志（全部历史）</h2>
    <div class="log-item">
-    <div class="log-head"><span class="log-name">PC 客户端</span><span class="log-date" id="logPcDate">—</span></div>
-    <div class="log-body" id="logPcText">正在读取…</div>
+    <div class="log-head"><span class="log-name">PC 客户端</span></div>
+    <div class="log-list" id="logPcList">正在读取…</div>
    </div>
    <div class="log-item">
-    <div class="log-head"><span class="log-name">网页端</span><span class="log-date" id="logWebDate">—</span></div>
-    <div class="log-body" id="logWebText">正在读取…</div>
+    <div class="log-head"><span class="log-name">网页端</span></div>
+    <div class="log-list" id="logWebList">正在读取…</div>
    </div>
    <div class="log-item">
-    <div class="log-head"><span class="log-name">手机端（Android）</span><span class="log-date" id="logApkDate">—</span></div>
-    <div class="log-body" id="logApkText">正在读取…</div>
+    <div class="log-head"><span class="log-name">手机端（Android）</span></div>
+    <div class="log-list" id="logApkList">正在读取…</div>
    </div>
    <div class="log-item">
-    <div class="log-head"><span class="log-name">下线机设备端</span><span class="log-date" id="logDevDate">—</span></div>
-    <div class="log-body" id="logDevText">正在读取…</div>
+    <div class="log-head"><span class="log-name">下线机设备端</span></div>
+    <div class="log-list" id="logDevList">正在读取…</div>
    </div>
   </div>
  </div>
@@ -2416,7 +3078,7 @@ async function loadList(){
  cols.forEach(c=>h+=`<th>${c}</th>`);
  h+="<th>图纸时间</th><th>备注</th></tr>";
  list.forEach((p,i)=>{
-  h+=`<tr onclick="loadDetail(${p.id},this)"><td>${i+1}</td><td>${p.material_code}</td><td>${p.name}</td><td>${p.model}</td>`;
+  h+=`<tr data-id="${p.id}" onclick="loadDetail(${p.id},this)"><td>${i+1}</td><td>${p.material_code}</td><td>${p.name}</td><td>${p.model}</td>`;
   if(all)h+=`<td>${p.category||""}</td>`;
   cols.forEach(c=>h+=`<td>${(p.ext||{})[c]||""}</td>`);
   h+=`<td>${p.drawing_date||""}</td><td>${p.remark||""}</td></tr>`;
@@ -2433,13 +3095,62 @@ async function loadDetail(id,tr){
  (p.change_logs||[]).forEach(c=>h+=`${c.time}　${c.content} —— ${c.oper}<br>`);
  if(!p.change_logs||!p.change_logs.length)h+="<span class='muted'>暂无</span>";
  h+="<br><b>图纸</b>（点击图片可放大查看）<br>";
- (p.drawings||[]).forEach(d=>{h+=`<div>${d.type} ${d.drawing_date}　`;
-  if(d.format==="pdf")h+=`<a style="color:#43CF7C" href="${d.url}" target="_blank">新窗口打开PDF</a><iframe src="${d.url}"></iframe>`;
-  else h+=`<img src="${d.url}" onclick="document.getElementById('ovl').querySelector('img').src='${d.url}';document.getElementById('ovl').style.display='flex'">`;
+ (p.drawings||[]).forEach((d,idx)=>{h+=`<div style="margin:6px 0">${d.type} ${d.drawing_date}　`;
+  h+=`<button onclick="printDrawing('${d.format}','${d.url}','${idx}')"
+       style="background:rgba(67,207,124,0.15);border:1px solid #43CF7C;color:#43CF7C;
+              border-radius:4px;padding:2px 8px;font-size:11px;cursor:pointer;margin-left:6px">🖨️ 打印</button>`;
+  if(d.format==="pdf")h+=`<a style="color:#43CF7C" href="${d.url}" target="_blank">新窗口打开PDF</a>
+    <iframe id="pdfView${idx}" src="${d.url}" style="width:100%;height:480px;border:1px solid #3A4156;border-radius:6px;margin-top:4px"></iframe>`;
+  else h+=`<img src="${d.url}" style="max-width:100%;border:1px solid #3A4156;border-radius:6px;margin-top:4px;cursor:zoom-in"
+    onclick="document.getElementById('ovl').querySelector('img').src='${d.url}';document.getElementById('ovl').style.display='flex'">`;
   h+="</div>"});
  document.getElementById("detail").innerHTML=h;
  // 详情面板自身滚动，加载后回到顶部
  document.getElementById("detail").scrollTop=0;}
+
+// 网页端打印图纸：
+// - PDF：让 iframe 内容执行 print()（浏览器内置 PDF 查看器已带这个能力）
+// - 图片：新开空白页 → 注入图片 → window.print()
+function printDrawing(format,url,idx){
+ if(format==="pdf"){
+  const iframe=document.getElementById("pdfView"+idx);
+  if(iframe && iframe.contentWindow){
+   // iframe 还没加载完 PDF 时等一下
+   try{ iframe.contentWindow.focus(); iframe.contentWindow.print(); }catch(e){
+    // 跨域时改用新窗口打开
+    window.open(url,"_blank").print();
+   }
+  }else{
+   // 找不到 iframe，新窗口打开让浏览器自己打印
+   const w=window.open(url,"_blank");
+   setTimeout(()=>w && w.print(), 1500);
+  }
+ }else{
+  // 图片：开新窗口放图片 → window.print()
+  const img=new Image();
+  img.crossOrigin="anonymous";
+  img.onload=()=>{
+   const w=window.open("","_blank","width=1200,height=900");
+   if(!w){ alert("浏览器阻止了弹出窗口，请允许后再试"); return; }
+   w.document.write(`
+    <html><head><title>打印图纸</title>
+    <style>
+     @page { margin: 8mm; }
+     body  { margin: 0; background: white; }
+     img   { max-width: 100%; max-height: 95vh; display: block;
+             margin: 0 auto; object-fit: contain; }
+    </style></head><body><img src="${url}"></body></html>`);
+   w.document.close();
+   setTimeout(()=>w.print(), 400);
+  };
+  img.onerror=()=>{
+   // 图片加载失败，降级为新窗口打开原图让用户自己 Ctrl+P
+   window.open(url,"_blank");
+  };
+  img.src=url;
+ }
+}
+
 document.getElementById("kw").addEventListener("keydown",e=>{if(e.key==="Enter")loadList();});
 
 // ==================== 库存页 ====================
@@ -2448,19 +3159,80 @@ let stockRows=[];
 let stockSort={key:null,dir:1};
 const SORT_LABEL={qty:"最新数量",day_use:"今日用量",week_use:"周用量",month_use:"月用量",year_use:"年用量"};
 let curPage="query",lastPage="query";
+// ===== 页面显示设置：本浏览器 localStorage，默认全部显示；至少保留一个 =====
+// 新增「项目」页，键版本升到 v2：旧的本机设置不带 landing，避免新页默认被隐藏
+const PAGE_PREFS_KEY="nd_page_prefs_v2";
+const PAGE_DEFS=[{key:"query",opt:"optQuery",nav:"navQuery"},
+                 {key:"stock",opt:"optStock",nav:"navStock"},
+                 {key:"crimp",opt:"optCrimp",nav:"navCrimp"},
+                 {key:"landing",opt:"optLanding",nav:"navLanding"}];
+function loadPagePrefs(){
+ let pref=null;
+ try{pref=JSON.parse(localStorage.getItem(PAGE_PREFS_KEY));}catch(e){}
+ // 未设置过则三个都开；已设置则至少保留一个
+ const on={};
+ PAGE_DEFS.forEach(d=>{on[d.key]=pref?!!pref[d.key]:true;});
+ if(!PAGE_DEFS.some(d=>on[d.key])) on.crimp=true;
+ PAGE_DEFS.forEach(d=>{
+  const el=document.getElementById(d.opt); if(el)el.checked=on[d.key];
+ });
+ return on;
+}
+function applyPagePrefs(){
+ const on=loadPagePrefs();
+ PAGE_DEFS.forEach(d=>{
+  const nav=document.getElementById(d.nav); if(nav)nav.style.display=on[d.key]?"":"none";
+ });
+ const names=PAGE_DEFS.filter(d=>on[d.key]).map(d=>({query:"图纸查询",stock:"库存查询",crimp:"线束压接",landing:"项目"})[d.key]);
+ const hint=document.getElementById("pagePrefsHint");
+ if(hint)hint.textContent="当前显示："+(names.length===PAGE_DEFS.length?"全部页面":names.join(" / "));
+ return on;
+}
+function savePagePrefs(){
+ const pref={};
+ PAGE_DEFS.forEach(d=>{pref[d.key]=document.getElementById(d.opt).checked;});
+ // 至少保留一个：取消最后一个勾选时恢复它并提示
+ if(!PAGE_DEFS.some(d=>pref[d.key])){
+  const last=document.getElementById("optCrimp");
+  last.checked=true; pref.crimp=true;
+ }
+ localStorage.setItem(PAGE_PREFS_KEY,JSON.stringify(pref));
+ const on=applyPagePrefs();
+ // 若当前页被隐藏，跳到第一个仍显示的页面
+ if(curPage!=="about"&&!on[curPage]){
+  const first=PAGE_DEFS.find(d=>on[d.key]);
+  if(first)go(first.key);
+ }
+}
 function go(pg){
- const q=pg==="query",s=pg==="stock",a=pg==="about";
+ // 被隐藏的页面不允许进入（关于页除外，设置入口需可达）
+ if(pg!=="about"&&pg!=="query"&&pg!=="stock"&&pg!=="crimp"&&pg!=="landing")return;
+ // 若目标页被隐藏（设置里取消勾选 / URL 直达已隐藏页），改到第一个仍显示的页面
+ if(pg!=="about"){
+  const on=loadPagePrefs();
+  if(!on[pg]){
+   const first=PAGE_DEFS.find(d=>on[d.key]);
+   pg=first?first.key:"crimp";
+  }
+ }
+ const q=pg==="query",s=pg==="stock",c=pg==="crimp",a=pg==="about",l=pg==="landing";
  if(!a)lastPage=pg;
  curPage=pg;
  document.getElementById("pageQuery").hidden=!q;
  document.getElementById("pageStock").hidden=!s;
+ document.getElementById("pageCrimp").hidden=!c;
+ document.getElementById("pageLanding").hidden=!l;
  document.getElementById("pageAbout").hidden=!a;
  document.getElementById("navQuery").className=q?"on":"";
  document.getElementById("navStock").className=s?"on":"";
- const title=a?"南都工作平台":(q?"南都图纸查询":"南都库存查询");
+ document.getElementById("navCrimp").className=c?"on":"";
+ document.getElementById("navLanding").className=l?"on":"";
+ const title=a?"南都工作平台":(q?"南都图纸查询":(s?"南都库存查询":(l?"南都项目评审":"南都压接查询")));
  document.getElementById("brand").textContent=title;
  document.title=title; // 浏览器标签标题同步切换
  if(s)loadStock(); // 每次切到库存页都重新取数
+ if(c)loadCrimpPlans(); // 切到压接页即按线束计划列出全部回路
+ if(l)loadLanding(); // 项目只读状态：每次切换重新取数
  if(a)loadAbout();
 }
 function toggleAbout(){ go(curPage==="about"?lastPage:"about"); }
@@ -2484,17 +3256,37 @@ function setPkgUi(prefix,o,fallbackName){
  dl.setAttribute("download",o.file||fallbackName);
  return true;
 }
-// 右侧更新日志：日期取安装包上传时间，内容取上传时填写的 changelog
-function setLog(prefix,o,key){
- const date=document.getElementById(prefix+"Date"),body=document.getElementById(prefix+"Text");
- if(!date||!body)return;
- const text=(o&&o[key||"changelog"])||"";
- date.textContent=(o&&o.uploaded_at)?("更新："+esc(o.uploaded_at)):"更新日期：—";
- body.textContent=String(text).trim()?text:"暂无更新日志（上传安装包时可填写）";
- body.classList.toggle("log-empty",!String(text).trim());
+// 右侧更新日志：当前版本 + history 数组，按上传时间倒序列出所有版本
+function renderLogList(id,o,key){
+ const box=document.getElementById(id);
+ if(!box)return;
+ const field=key||"changelog";
+ const entries=[];
+ if(o&&(String(o[field]||"").trim()||o.uploaded_at))
+  entries.push({uploaded_at:o.uploaded_at||"",version:o.version||"",changelog:o.changelog||"",changelog_web:o.changelog_web||"",current:true});
+ if(o&&Array.isArray(o.history)) for(const h of o.history) entries.push(h);
+ if(!entries.length){box.innerHTML='<div class="log-empty">暂无更新日志（上传安装包时可填写）</div>';return;}
+ // 同一天多次上传只显示当天最新一条：先按上传时间倒序，再按日期（前 10 位）去重
+ const sorted=entries.slice().sort((a,b)=>{
+  const x=String(a.uploaded_at||""),y=String(b.uploaded_at||"");
+  return x<y?1:(x>y?-1:0);
+ });
+ const seenDays={},daily=[];
+ for(const e of sorted){
+  const d=String(e.uploaded_at||"").slice(0,10);
+  if(d){ if(seenDays[d])continue; seenDays[d]=1; }
+  daily.push(e);
+ }
+ box.innerHTML=daily.map(e=>{
+  const text=String(e[field]||e.changelog||"").trim()||"暂无更新日志";
+  const date=e.uploaded_at?("更新："+esc(e.uploaded_at)):"更新日期：—";
+  const ver=e.version?('<span class="log-ver">'+esc(e.version)+'</span>'):"";
+  const badge=e.current?'<span class="log-badge">当前版本</span>':"";
+  return '<div class="log-entry"><div class="log-date">'+date+ver+badge+'</div><div class="log-body">'+esc(text)+'</div></div>';
+ }).join("");
 }
 // 静态二维码：内容固定，不随访问地址变化；二维码图片由管理员生成后作为资源打包
-const APK_QR_URL="http://192.168.1.16:8080/api/update/android/package";
+const APK_QR_URL="http://192.168.1.233:8080/api/update/android/package";
 async function loadAbout(){
  document.getElementById("apkUrl").innerHTML="扫码地址："+esc(APK_QR_URL)
   +"<br>手机与电脑需处于同一局域网；服务器 IP 或端口变更时，请重新生成二维码。";
@@ -2502,27 +3294,27 @@ async function loadAbout(){
   const r=await fetch("/api/update/info",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
   const info=await r.json();
   setPkgUi("pc",info,"南都工作平台_Setup.exe");
-  setLog("logPc",info);
-  setLog("logWeb",info,"changelog_web");
+  renderLogList("logPcList",info,"changelog");
+  renderLogList("logWebList",info,"changelog_web");
  }catch(e){
   document.getElementById("pcMeta").textContent="版本信息读取失败："+e.message;
-  setLog("logPc",null);setLog("logWeb",null);
+  renderLogList("logPcList",null);renderLogList("logWebList",null);
  }
  try{
   const info=await(await fetch("/api/update/android/info")).json();
   setPkgUi("apk",info,"ND_DrawingManagement.apk");
-  setLog("logApk",info);
+  renderLogList("logApkList",info,"changelog");
  }catch(e){
   document.getElementById("apkMeta").textContent="版本信息读取失败："+e.message;
-  setLog("logApk",null);
+  renderLogList("logApkList",null);
  }
  try{
   const info=await(await fetch("/api/update/device/info?arch=x86")).json();
   setPkgUi("dev",info,"下线机设备x86.exe");
-  setLog("logDev",info);
+  renderLogList("logDevList",info,"changelog");
  }catch(e){
   document.getElementById("devMeta").textContent="版本信息读取失败："+e.message;
-  setLog("logDev",null);
+  renderLogList("logDevList",null);
  }
 }
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
@@ -2544,7 +3336,404 @@ function stockRank(p){
  return 5;           // 无数量且未设预警
 }
 )HTML";
-    page += R"PAGE2(async function loadStock(){
+    page += R"PAGE2(// ===== 线束压接：按回路前缀查看分支完成进度，右侧查看压接图 =====
+const CRIMP_ST={0:"待分配",1:"待生产",2:"进行中",3:"已完成",4:"已作废"};
+async function crimpQuery(extra){
+ try{
+  const body=Object.assign({action:"cut_query"},extra||{});
+  const r=await fetch("/api/data",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const j=await r.json();
+  return (j&&j.ok&&Array.isArray(j.items))?j.items:[];
+ }catch(e){return [];}
+}
+// ===== 压接页主视图：一级折叠=线束计划（型号/计划时间），二级=该计划全部回路 =====
+let crimpPlans=[];      // 服务端 crimp_plans 返回的计划+回路
+let crimpDocs=[];        // 压接图列表
+let crimpMachineName={}; // machineId → 机台名
+let crimpOpen={};        // planId → 是否展开
+let crimpGroupOpen={};   // planId:前缀 → 是否展开
+// 计划分组：派工中默认展开，待派工/历史计划默认折叠，用户可自行展开
+let crimpCatOpen={active:true,pending:false,history:false};
+let crimpLoaded=false;
+async function loadCrimpPlans(){
+ const hint=document.getElementById("crimpHint");
+ hint.textContent="正在加载派工中与历史计划的回路…";
+ const [plans,docs,machines]=await Promise.all([
+  crimpQuery({what:"crimp_plans"}),
+  crimpQuery({what:"crimp_drawings"}),
+  crimpQuery({what:"machines"})
+ ]);
+ crimpPlans=plans; crimpDocs=docs; crimpLoaded=true;
+ crimpMachineName={}; machines.forEach(m=>{crimpMachineName[m.id]=m.name||m.code;});
+ document.getElementById("crimpModelList").innerHTML=
+  [...new Set(docs.map(d=>d.model).filter(Boolean))].map(m=>`<option value="${esc(m)}"></option>`).join("");
+ hint.textContent="按线束计划列出全部回路；输入回路/前缀筛选并自动定位 PDF";
+ renderCrimpTree();
+}
+// 刷新按钮：只更新「下线完成状态」，不动筛选/展开/PDF/压接图列表。
+// 仅重新取 crimp_plans，把每个回路的状态字段合并进现有数据后原位重绘树。
+async function refreshCrimpStatus(){
+ const hint=document.getElementById("crimpHint");
+ hint.textContent="正在刷新下线完成状态…";
+ const plans=await crimpQuery({what:"crimp_plans"});
+ if(!plans||!plans.length){ hint.textContent="刷新失败，请稍后重试"; return; }
+ const byId={}; plans.forEach(p=>{byId[Number(p.id)]=p;});
+ crimpPlans.forEach(p=>{
+  const np=byId[Number(p.id)];
+  if(!np)return;
+  p.dispatching=np.dispatching; p.taskGroup=np.taskGroup;
+  p.category=np.category;
+  p.doneCount=np.doneCount; p.circuitCount=np.circuitCount;
+  const fresh={}; (np.circuits||[]).forEach(c=>{fresh[String(c.circuit||"").toUpperCase()]=c;});
+  (p.circuits||[]).forEach(c=>{
+   const nc=fresh[String(c.circuit||"").toUpperCase()];
+   if(!nc)return;
+   c.status=nc.status; c.statusText=nc.statusText; c.machineId=nc.machineId;
+   c.operator=nc.operator; c.finishedAt=nc.finishedAt; c.count=nc.count;
+  });
+ });
+ const box=document.getElementById("crimpTree");
+ const scrollTop=box?box.scrollTop:0;
+ renderCrimpTree(true);          // keepOpen：不重新自动筛选/定位 PDF
+ if(box)box.scrollTop=scrollTop;
+ if(crimpDetailKey.pid) showCrimpDetail(crimpDetailKey.pid,crimpDetailKey.kw);
+ hint.textContent="下线完成状态已刷新";
+}
+let crimpDetailKey={pid:0,kw:""};
+// 过滤后的计划列表：派工中在前，同组按计划日期倒序
+function crimpFiltered(){
+ const model=(document.getElementById("crimpModel").value||"").trim().toUpperCase();
+ const kw=(document.getElementById("crimpPrefix").value||"").trim().toUpperCase();
+ const plans=[];
+ for(const p of crimpPlans){
+  if(model&&String(p.name||"").toUpperCase().indexOf(model)<0) continue;
+  const cs=(p.circuits||[]).filter(c=>!kw||String(c.circuit||"").toUpperCase().indexOf(kw)>=0);
+  if(kw&&!cs.length) continue;
+  plans.push({plan:p,circuits:cs,filtering:!!kw});
+ }
+ const catOrder={active:0,pending:1,history:2};
+ plans.sort((a,b)=>((catOrder[a.plan.category]??2)-(catOrder[b.plan.category]??2))
+  ||String(b.plan.planDate||"").localeCompare(String(a.plan.planDate||""))
+  ||String(a.plan.name||"").localeCompare(String(b.plan.name||"")));
+ return {plans:plans,kw:kw};
+}
+// 回路主干前缀：A01.A → A01；没有分隔符的回路不额外增加折叠层
+function crimpCircuitPrefix(circuit){
+ const m=String(circuit||"").trim().match(/^(.+?)[.\-_\/]/);
+ return m?m[1]:"";
+}
+// 保持服务端回路顺序，把有前缀的回路与独立回路穿插分组
+function crimpCircuitEntries(cs){
+ const entries=[],groups={};
+ for(const c of cs){
+  const prefix=crimpCircuitPrefix(c.circuit);
+  if(!prefix){
+   let last=entries[entries.length-1];
+   if(!last||last.type!=="direct"){ last={type:"direct",circuits:[]}; entries.push(last); }
+   last.circuits.push(c);
+   continue;
+  }
+  const key=prefix.toUpperCase();
+  if(!groups[key]){ groups[key]={type:"prefix",prefix:prefix,circuits:[]}; entries.push(groups[key]); }
+  groups[key].circuits.push(c);
+ }
+ return entries;
+}
+function crimpCircuitHtml(p,c,prog){
+ const st=Number(c.status);
+ const tagCls=st===3?"done":(st===2?"doing":"wait");
+ let h=`<span class="crimp-circle" data-pid="${p.id}" data-kw="${esc(c.circuit)}" title="点击在压接图中定位">
+  <span class="c">${esc(c.circuit)}</span>`;
+ if(prog&&st>=0){
+  h+=`<span class="crimp-tag ${tagCls}">${esc(c.statusText||CRIMP_ST[st]||"")}</span>`;
+  if(c.machineId) h+=`<span class="crimp-tag">${esc(crimpMachineName[c.machineId]||("机台"+c.machineId))}</span>`;
+  if(c.operator) h+=`<span class="crimp-plan-meta">${esc(c.operator)}</span>`;
+  if(st===3&&c.finishedAt) h+=`<span class="crimp-plan-meta">${esc(String(c.finishedAt).slice(5,16))}</span>`;
+ }
+ return h+"</span>";
+}
+// 右下角回路明细：前缀=该前缀全部子回路，回路=单根
+function showCrimpDetail(pid,kw){
+ const box=document.getElementById("crimpDetail");
+ if(!box)return;
+ crimpDetailKey={pid:Number(pid),kw:String(kw||"")};
+ const p=crimpPlans.find(x=>Number(x.id)===Number(pid));
+ if(!p){box.innerHTML='<div class="muted">未找到该计划</div>';return;}
+ const key=String(kw||"").trim().toUpperCase();
+ let list=(p.circuits||[]);
+ if(key){
+  const prefix=crimpCircuitPrefix(key).toUpperCase();
+  list=list.filter(c=>{
+   const ck=String(c.circuit||"").toUpperCase();
+   return ck===key||ck.indexOf(key+".")===0||(prefix&&ck.indexOf(prefix+".")===0);
+  });
+ }
+ const label=key?(list.length>1?`${key} · ${list.length} 条子回路`:`${key} · 回路明细`):"回路明细";
+ let h=`<div class="detail-title">${esc(p.label||p.name||"")} — ${esc(label)}</div>`;
+ if(!list.length) h+='<div class="muted" style="padding:20px;text-align:center">暂无明细</div>';
+ list.forEach(c=>{
+  const st=Number(c.status);
+  const cls=st===3?"done":(st===2?"doing":"wait");
+  const machine=c.machineId?crimpMachineName[c.machineId]||("机台"+c.machineId):"";
+  // 卡片式：字段 flex-wrap 自动换行，全部列都在面板宽度内，内容长时自动加高行
+  h+=`<div class="detail-card ${cls}">`;
+  h+=`<div class="detail-card-head">`;
+  h+=`<span class="detail-circuit">${esc(c.circuit)}</span>`;
+  h+=`<span class="crimp-tag ${cls}">${esc(c.statusText||CRIMP_ST[st]||"")}</span>`;
+  h+=`<span class="detail-machine">${esc(machine)}</span>`;
+  h+=`<span>${esc(c.operator||"")}</span>`;
+  h+=`<span>${esc(c.finishedAt?String(c.finishedAt).slice(5,16):"")}</span>`;
+  h+=`</div><div class="detail-card-body">`;
+  const fields=[["截面",c.section],["颜色",c.color],["长度",c.wireLength],
+    ["左端子",c.terminalLeft],["右端子",c.terminalRight],
+    ["左压前",c.workLeft],["右压前",c.workRight]];
+  fields.forEach(f=>{ if(f[1]) h+=`<span class="detail-field"><b>${esc(f[0])}</b>${esc(f[1])}</span>`; });
+  h+=`</div></div>`;
+ });
+ box.innerHTML=h;
+}
+function renderCrimpTree(keepOpen){
+ const kw=(document.getElementById("crimpPrefix").value||"").trim();
+ if(kw&&!keepOpen){
+  // 输入了回路/前缀：用输入的关键词（前缀）定位，而不是第一条子回路，
+  // 这样搜 B01 时定位到 B01 本体，展开后能看到它的全部子回路。
+  const f=crimpFiltered();
+  if(f.plans.length){
+   const p=f.plans[0];
+   crimpOpen[p.plan.id]=true;
+   showCrimpDetail(p.plan.id,kw);
+   openCrimpPlanPdf(p.plan.id,kw);
+  }
+ }
+ const {plans}=crimpFiltered();
+ const box=document.getElementById("crimpTree");
+ // 有筛选时自动展开含命中结果的分组，避免看不到搜索结果
+ if(kw){
+  const cats={}; plans.forEach(x=>{cats[x.plan.category||"pending"]=true;});
+  Object.keys(cats).forEach(c=>{crimpCatOpen[c]=true;});
+ }
+ const badge=document.getElementById("crimpBadge");
+ const doing=plans.filter(x=>Number(x.plan.dispatching)===1).length;
+ const totalCircuits=plans.reduce((s,x)=>s+x.circuits.length,0);
+ badge.className="badge "+(doing?"crimp-no":"");
+ badge.textContent=doing?`派工中 ${doing} 个计划`:"暂无派工中计划";
+ document.getElementById("crimpCount").textContent=`共 ${plans.length} 个计划 / ${totalCircuits} 条回路`;
+ if(!plans.length){
+  box.innerHTML='<div class="crimp-empty">'+(crimpLoaded?"没有匹配的线束计划，请调整型号或回路前缀":"正在加载…")+'</div>';
+  return;
+ }
+ let h="";
+ const CAT_META={active:"派工中",pending:"待派工",history:"历史计划"};
+ let curCat="";
+ for(const {plan:p,circuits:cs,filtering} of plans){
+  const cat=CAT_META[p.category]?p.category:"pending";
+  if(cat!==curCat){
+   if(curCat) h+=`</div></div>`;
+   curCat=cat;
+   // 有筛选时自动展开命中的分组；否则按用户上次展开状态（active 默认开）
+   const catOpen=Object.prototype.hasOwnProperty.call(crimpCatOpen,cat)
+     ?!!crimpCatOpen[cat]:(cat==="active");
+   h+=`<div class="crimp-cat${catOpen?" open":""}" data-cat="${cat}">
+    <div class="crimp-cat-head" onclick="toggleCrimpCategory('${cat}')">
+     <span class="caret">▶</span><span class="crimp-cat-title">${CAT_META[cat]}</span>
+     <span class="crimp-plan-meta">${plans.filter(x=>(CAT_META[x.plan.category]?x.plan.category:"pending")===cat).length} 个计划</span>
+    </div><div class="crimp-cat-body">`;
+  }
+  // 只要回路带有真实任务状态（含历史计划），就把状态/机台/操作员一并显示出来
+  const prog=(p.circuits||[]).some(c=>Number(c.status)>=0);
+  const open=!!crimpOpen[p.id]||(filtering&&cs.length>0);
+  const stat=prog?`已完成 ${Number(p.doneCount)}/${Number(p.circuitCount)}`:"历史计划";
+  h+=`<div class="crimp-plan${open?" open":""}" data-pid="${p.id}">
+   <div class="crimp-plan-head" onclick="toggleCrimpPlan(${p.id})">
+    <span class="caret">▶</span>
+    <span class="crimp-plan-title">${esc(p.label||p.name)}</span>
+    <span class="crimp-plan-meta">${cat==="active"?("派工中"+(p.taskGroup?" · "+esc(p.taskGroup)+" 组":"")):(cat==="pending"?"待派工":"历史")}</span>
+    <span class="crimp-plan-meta">${cs.length} 条回路 · ${stat}</span>
+    <span style="flex:1"></span>
+    <button onclick="event.stopPropagation();openCrimpPlanPdf(${p.id},document.getElementById('crimpPrefix').value)">查看压接图</button>
+   </div>
+   <div class="crimp-circles">`;
+  if(open){
+  if(!cs.length) h+=`<span class="crimp-plan-meta">该计划暂无回路明细</span>`;
+  // 前缀是否可压接必须依据该前缀的全部子回路，不能只依据筛选后可见的几条
+  const allByPrefix={};
+  for(const c of (p.circuits||[])){
+   const prefix=crimpCircuitPrefix(c.circuit);
+   if(!prefix) continue;
+   const key=prefix.toUpperCase();
+   if(!allByPrefix[key]) allByPrefix[key]=[];
+   allByPrefix[key].push(c);
+  }
+  for(const entry of crimpCircuitEntries(cs)){
+   if(entry.type==="direct"){
+    h+=`<div class="crimp-direct-circles">${entry.circuits.map(c=>crimpCircuitHtml(p,c,prog)).join("")}</div>`;
+    continue;
+   }
+   const key=entry.prefix.toUpperCase();
+   const all=allByPrefix[key]||entry.circuits;
+   const done=all.filter(c=>Number(c.status)===3).length;
+   const ready=all.length>0&&done===all.length;
+   const groupKey=`${p.id}:${key}`;
+   const searchKw=kw.toUpperCase();
+   const autoOpen=filtering&&(key===searchKw||crimpCircuitPrefix(kw).toUpperCase()===key);
+   const groupOpen=Object.prototype.hasOwnProperty.call(crimpGroupOpen,groupKey)
+    ?!!crimpGroupOpen[groupKey]:autoOpen;
+   const countText=filtering&&entry.circuits.length!==all.length
+    ?`${entry.circuits.length}/${all.length} 条子回路`:`${all.length} 条子回路`;
+   h+=`<div class="crimp-prefix${groupOpen?" open":""}" data-pid="${p.id}" data-prefix="${esc(entry.prefix)}">
+    <div class="crimp-prefix-head" title="点击展开/收起子回路">
+     <span class="caret">▶</span>
+     <span class="crimp-prefix-title">${esc(entry.prefix)}</span>
+     <span class="crimp-plan-meta">${countText}</span>`;
+   if(prog){
+    h+=`<span class="crimp-plan-meta">已完成 ${done}/${all.length}</span>
+     <span class="crimp-tag ${ready?"done":"wait"}">${ready?"压接已就绪":"下线未完成"}</span>`;
+   }
+   h+=`</div><div class="crimp-prefix-circles">${groupOpen?entry.circuits.map(c=>crimpCircuitHtml(p,c,prog)).join(""):""}</div></div>`;
+  }
+  }
+  h+=`</div></div>`;
+ }
+ if(curCat) h+=`</div></div>`;
+ box.innerHTML=h;
+ // 点击前缀/子回路：先刷新一次下线完成状态（会重绘树），再执行展开/详情/PDF 定位。
+ // 注意 refreshCrimpStatus 内部会 renderCrimpTree 重建 DOM，所以先取好参数再 await。
+ box.querySelectorAll(".crimp-prefix-head").forEach(el=>{
+  el.addEventListener("click",async ()=>{
+   const group=el.parentElement;
+   const pid=Number(group.getAttribute("data-pid"));
+   const prefix=group.getAttribute("data-prefix");
+   await refreshCrimpStatus();          // 点击时先刷新状态（只刷状态，不动筛选/PDF列表）
+   toggleCrimpGroup(pid,prefix);        // 展开/收起该前缀的全部子回路
+   showCrimpDetail(pid,prefix);         // 右下角显示该前缀全部子回路明细
+   openCrimpPlanPdf(pid,prefix);        // 右侧打开该计划压接图并定位到前缀
+  });
+ });
+ box.querySelectorAll(".crimp-circle[data-kw]").forEach(el=>{
+  el.addEventListener("click",async ()=>{
+   const pid=Number(el.getAttribute("data-pid"));
+   const kw=el.getAttribute("data-kw");
+   await refreshCrimpStatus();          // 点击时先刷新状态
+   showCrimpDetail(pid,kw);             // 右下角只显示该回路明细
+   openCrimpPlanPdf(pid,kw);
+  });
+ });
+}
+function toggleCrimpCategory(cat){
+ crimpCatOpen[cat]=!crimpCatOpen[cat];
+ renderCrimpTree(true);
+}
+function toggleCrimpPlan(pid){
+ crimpOpen[pid]=!crimpOpen[pid];
+ renderCrimpTree(true);
+}
+function toggleCrimpGroup(pid,prefix){
+ const key=`${pid}:${String(prefix||"").toUpperCase()}`;
+ crimpGroupOpen[key]=!crimpGroupOpen[key];
+ renderCrimpTree(true);
+}
+// 打开某计划的压接图；kw 非空时定位到该回路/前缀
+async function openCrimpPlanPdf(pid,kw){
+ const p=crimpPlans.find(x=>Number(x.id)===Number(pid));
+ if(!p)return;
+ const hint=document.getElementById("crimpHint");
+ const sel=document.getElementById("crimpPdfSel");
+ const model=String(p.name||"").trim();
+ const docs=crimpDocs.filter(d=>String(d.model||"").trim().toUpperCase()===model.toUpperCase());
+ if(!docs.length){
+  sel.innerHTML='<option value="">未绑定压接图</option>';
+  document.getElementById("crimpPdfBody").innerHTML=
+   `<div class="empty">型号 ${esc(model)} 还没有绑定压接图<br>请在 PC 端「线束压接」上传后再试</div>`;
+  hint.textContent=`未找到型号 ${model} 的压接图`;
+  return;
+ }
+ sel.innerHTML=docs.map(d=>`<option value="${d.id}">${esc(d.fileName)}</option>`).join("");
+ sel.value=String(docs[0].id);
+ const key=String(kw||"").trim();
+ // 回退前缀：优先用搜索框的值，否则取回路编号「.」前的主干（B01.A → B01）
+ const boxKw=(document.getElementById("crimpPrefix").value||"").trim();
+ crimpPrefixKw=boxKw||key.split(/[.\-_\/]/)[0];
+ await jumpCrimp(key);
+}
+// 当前定位用的回路/前缀（PDF 未定位到时回退用）
+let crimpPrefixKw="";
+function onCrimpPdfChange(){ jumpCrimp(crimpPrefixKw); }
+async function crimpSearchPages(id,kw){
+ try{
+  const r=await fetch(`/api/crimp/search?id=${encodeURIComponent(id)}&kw=${encodeURIComponent(kw)}`,{cache:"no-store"});
+  return await r.json();
+ }catch(e){return {ok:false,pages:[]};}
+}
+// 打开 iframe；page>0 时带上 #page=N，kw 非空时带 #search=kw（Chromium 内置 PDF 查看器支持跳页与高亮）
+function showCrimpPdf(page,kw){
+ const id=document.getElementById("crimpPdfSel").value;
+ const body=document.getElementById("crimpPdfBody");
+ if(!id){
+  body.innerHTML='<div class="empty">选择压接图后在线查看<br>搜索回路前缀会自动定位到对应页</div>';
+  return;
+ }
+ const kwKey=(kw||"").trim();
+ if(kwKey){
+  // 优先显示服务端渲染的局部放大图（红框标出关键词），点击图片/按钮用新窗口查看
+  const loc=`/api/crimp/locate?id=${encodeURIComponent(id)}&kw=${encodeURIComponent(kwKey)}`;
+  body.innerHTML=`<div class="crimp-tools"><button class="crimp-btn" onclick="showCrimpFullPdf(${page||1})">查看完整 PDF</button>`
+   +`<span class="muted">绿框为「${esc(kwKey)}」位置，点击图片可放大</span></div>`
+   +`<img class="crimp-locate" src="${loc}" alt="定位图" onclick="zoomCrimpLocate(this.src)" onerror="this.outerHTML='<div class=crimp-empty>该回路未能在压接图中定位，请查看完整 PDF</div>'">`;
+ }else{
+  body.innerHTML='<iframe class="crimp-pdf" src="/api/crimp/pdf?id='+encodeURIComponent(id)+'"></iframe>';
+ }
+}
+function showCrimpFullPdf(page){
+ const id=document.getElementById("crimpPdfSel").value;
+ if(!id)return;
+ window.open(`/api/crimp/pdf?id=${encodeURIComponent(id)}#page=${page||1}&zoom=page-width`,"_blank");
+}
+function openCrimpPdfNewWindow(){
+ const id=document.getElementById("crimpPdfSel").value;
+ if(!id){ document.getElementById("crimpHint").textContent="请先选择压接图"; return; }
+ window.open(`/api/crimp/pdf?id=${encodeURIComponent(id)}`,"_blank");
+}
+function zoomCrimpLocate(src){
+ const ovl=document.getElementById("ovl");
+ ovl.querySelector("img").src=src;
+ ovl.style.display="flex";
+}
+// 在 PDF 中定位关键词：先按传入关键词找页码，找不到再回退到查询前缀
+async function jumpCrimp(kw){
+ const hint=document.getElementById("crimpHint");
+ const id=document.getElementById("crimpPdfSel").value;
+ if(!id){ hint.textContent="请先在右上角选择压接图，再点左侧回路定位"; return; }
+ const key=(kw||"").trim();
+ if(!key){ showCrimpPdf(1,""); return; }
+ let r=await crimpSearchPages(id,key);
+ if((!r.ok||!r.pages||!r.pages.length)&&crimpPrefixKw&&key!==crimpPrefixKw){
+  const r2=await crimpSearchPages(id,crimpPrefixKw);
+  if(r2.ok&&r2.pages&&r2.pages.length){ r=r2; kw=crimpPrefixKw; }
+ }
+ if(!r.ok){ hint.textContent="定位失败，请重试"; return; }
+ if(!r.hasText){
+  hint.textContent="该 PDF 为扫描件（无文字层），无法自动定位，请手动翻页查看";
+  showCrimpPdf(0,""); return;
+ }
+ if(!r.pages||!r.pages.length){
+  hint.textContent=`压接图中未包含「${key}」（该回路可能无需压接），已打开完整 PDF`;
+  showCrimpPdf(1,"");
+  // 在 PDF 上方给出明确提示，避免用户误以为定位失败
+  const body=document.getElementById("crimpPdfBody");
+  if(body){
+   const tip=document.createElement("div");
+   tip.className="muted";
+   tip.style.cssText="margin-bottom:8px;font-size:12px;color:#43CF7C";
+   tip.textContent=`压接图中未找到「${key}」，该回路可能不需压接；已显示完整 PDF，请人工查看。`;
+   body.insertBefore(tip,body.firstChild);
+  }
+  return;
+ }
+ showCrimpPdf(r.pages[0],kw);
+ hint.textContent=`已定位「${kw}」→ 第 ${r.pages[0]} 页，右侧已放大显示（红框为关键词，点击图片可再放大）`
+  +(r.pages.length>1?`（共 ${r.pages.length} 页含该关键词：${r.pages.join("、")}）`:"");
+}
+async function loadStock(){
  let list=[];
  try{list=await(await fetch("/api/stock",{cache:"no-store"})).json();}catch(e){}
  stockRows=Array.isArray(list)?list:[];
@@ -2800,14 +3989,277 @@ function renderStock(p,d){
    <div class="legend"><span>当月每日用量合计</span><span>入库/补货不计入用量</span><span>最多展示 120 个月</span><span>鼠标移到图上任意位置即可查看数据</span></div></div>`;
 }
 
+// ===== 项目只读状态页 =====
+// 只调用 /api/data 的 tech_query；本页没有写入、审批或电子签核入口。
+async function techQuery(kind,args){
+ try{
+  const r=await fetch("/api/data",{method:"POST",headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({action:"tech_query",kind:kind,args:args||{}})});
+  const j=await r.json();
+  return (j&&j.ok&&Array.isArray(j.items))?j.items:[];
+ }catch(e){return [];}
+}
+function landRich(s){
+ let t=String(s==null?"":s);
+ t=t.replace(/<script[\s\S]*?<\/script>/gi,"")
+    .replace(/\son\w+\s*=\s*"[^"]*"/gi,"")
+    .replace(/\son\w+\s*=\s*'[^']*'/gi,"");
+ const m=t.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+ if(m)t=m[1];
+ return t;
+}
+function landText(s){
+ const t=String(s==null?"":s).trim();
+ if(!t)return "<span class='land-muted'>无</span>";
+ return t.charAt(0)==="<"?landRich(t):esc(t).replace(/\n/g,"<br>");
+}
+function landTable(headers,rows,cols){
+ if(!rows||!rows.length)return "<div class='empty'>暂无记录</div>";
+ let h="<table><thead><tr>"+headers.map(x=>"<th>"+esc(x)+"</th>").join("")+"</tr></thead><tbody>";
+ rows.forEach(r=>{
+  h+="<tr>"+cols.map(c=>"<td>"+esc(r[c]==null?"":r[c])+"</td>").join("")+"</tr>";
+ });
+ return h+"</tbody></table>";
+}
+function landStateClass(v){
+ const s=String(v||"");
+ if(/不可|冻结|不通过|暂停|停用|待重新评审/.test(s))return "bad";
+ if(/临时|待|有条件|评审中|准备/.test(s))return "warn";
+ return "ok";
+}
+function landPanel(title,inner){
+ return "<div class='land-panel'><div class='panel-head'>"+esc(title)+
+        "</div><div class='panel-body'>"+inner+"</div></div>";
+}
+let landingPid=0;
+async function loadLanding(pid){
+ const target=Number(pid)||landingPid||0;
+ const items=await techQuery("landing_status",{project_id:target});
+ const d=items[0]||{};
+ const cur=d.project||{};
+ if(cur.id)landingPid=Number(cur.id);
+ renderLanding(d);
+}
+function selectLandingProject(pid){ landingPid=Number(pid)||0; loadLanding(landingPid); }
+// 项目资料树：与 PC 端目录一致，全部只读展示（含历史版本和附件）
+function landDocItem(d){
+ if(!d)return "";
+ const tag=d.is_current==="是"
+  ? "<span class='land-tag'>当前生效</span>"
+  : "<span class='land-tag off'>历史版本</span>";
+ // 磁盘文件下载链接（file_path 非空才显示）
+ const downloadLink=d.id && d.file_path
+  ? "　<a href='/api/landing/doc?id="+Number(d.id)+"' target='_blank'>下载文件</a>"
+  : "";
+ return "<div class='land-item'><b>"+esc(d.doc_name||"未命名资料")+"</b>"+tag+
+   "<br><span class='land-muted'>版本："+esc(d.doc_version||"—")+
+   "　关联评审："+esc(d.review_version||"—")+
+   "　上传："+esc(d.upload_date||"—")+" / "+esc(d.uploader||"—")+
+   downloadLink+"</span>"+
+   (d.remark?"<div>"+landText(d.remark)+"</div>":"")+
+   (d.attachment?"<div>"+landText(d.attachment)+"</div>":"")+"</div>";
+}
+function landTreeGroup(title,inner,open){
+ return "<details"+(open?" open":"")+"><summary>"+esc(title)+
+        "</summary><div class='land-node'>"+
+        (inner||"<div class='land-muted'>暂无资料</div>")+"</div></details>";
+}
+function landSub(title,inner){
+ return "<div class='land-sub'><div class='land-sub-title'>"+esc(title)+"</div>"+
+        (inner||"<div class='land-muted'>无</div>")+"</div>";
+}
+function landProjectTree(d){
+ const docs=d.docs||[],parts=d.parts||[],revs=d.part_changes||[],molds=d.molds||[],
+       changes=d.changes||[],reviews=d.reviews||[],
+       findings=(d.review_findings||[]);
+ const BOM=["产品BOM","电子BOM","物料BOM","总产品BOM"];
+ const bomDocs=docs.filter(x=>BOM.indexOf(x.doc_type)>=0);
+ // 产品图纸已不在资料中心录入（改为图纸板块关联只读），legacy 筛掉
+ const special=["采购图纸","更改记录","产品评审记录"].concat(BOM,["产品图纸","作业指导书"]);
+ const otherDocs=docs.filter(x=>special.indexOf(x.doc_type)<0);
+ const guideDocs=docs.filter(x=>x.doc_type==="作业指导书");
+ const partNodes=parts.map(p=>{
+  const pRevs=revs.filter(x=>x.part_no===p.part_no);
+  const pMolds=molds.filter(x=>x.part_no===p.part_no);
+  const drawings="<div class='land-item'><b>当前图纸版本："+esc(p.current_version||"—")+
+   "</b><span class='land-tag'>"+esc(p.version_status||"—")+"</span></div>"+
+   pRevs.map(x=>"<div class='land-item'><b>"+esc(x.change_no||"图纸变更")+"</b>："+
+    esc(x.old_version||"—")+" → "+esc(x.new_version||"—")+
+    " <span class='land-muted'>"+esc(x.review_version||"")+" "+esc(x.change_date||"")+
+    " "+esc(x.status||"")+"</span>"+
+    (x.reason?"<div>"+landText(x.reason)+"</div>":"")+
+    (x.attachment?"<div>"+landText(x.attachment)+"</div>":"")+"</div>").join("");
+  const moldItems=pMolds.map(x=>"<div class='land-item'><b>"+esc(x.mold_code||"模具")+
+   "</b> <span class='land-muted'>"+esc(x.status||"")+"　对应图纸："+esc(x.drawing_version||"—")+
+   "　供应商："+esc(x.supplier||"—")+"</span>"+
+   (x.reason?"<div>"+landText(x.reason)+"</div>":"")+
+   (x.attachment?"<div>"+landText(x.attachment)+"</div>":"")+"</div>").join("");
+  const inner=landSub("物料图纸 / 版本记录",drawings)+
+   landSub("示意图",p.attachment?landText(p.attachment):"")+
+   landSub("开模记录",moldItems);
+  return "<details><summary>"+esc(p.part_no||"")+" "+esc(p.part_name||"")+
+   " <span class='land-tag'>"+esc(p.current_version||"—")+"</span></summary>"+
+   "<div class='land-node'>"+inner+"</div></details>";
+ }).join("");
+ // 更改记录 / 评审记录 由结构化 Tab 展示，资料树不再重复渲染 legacy 资料行
+ // 产品图纸可关联产品库：这里直接列出这些产品在图纸板块已有图纸，不复制版本。
+ const linked=d.linked_drawings||[],productGroups={};
+ linked.forEach(x=>{
+  const key=String(x.product_id||0);
+  if(!productGroups[key])productGroups[key]={product_id:x.product_id,category:x.category,
+   model:x.model,name:x.product_name,items:[]};
+  productGroups[key].items.push(x);
+ });
+ const linkedNodes=Object.keys(productGroups).map(k=>{
+  const g=productGroups[k];
+  const sources=Array.from(new Set(g.items.map(x=>x.source).filter(Boolean))).join(" / ");
+  const label=(g.category?g.category+" / ":"")+(g.model||g.name||"产品")+
+   (g.name?"　"+g.name:"")+"（图纸板块"+(sources?" · "+sources:"")+"）";
+  return landSub(label,g.items.map(x=>
+   "<div class='land-item'><b>"+esc(x.type||"图纸")+"</b>　"+esc(x.drawing_date||"—")+
+   " <span class='land-muted'>"+esc(x.format||"")+"</span>"+
+   " <a href='"+esc(x.url||"#")+"' target='_blank'>打开图纸</a>　"+
+   "<a href='/?page=query&id="+Number(g.product_id||0)+"' target='_blank'>在图纸板块查看</a>"+
+   "</div>").join(""));
+ }).join("");
+ return landTreeGroup("产品BOM",bomDocs.map(landDocItem).join(""),true)+
+  landTreeGroup("采购图纸（按零件号）",partNodes,true)+
+  landTreeGroup("图纸板块关联产品图纸",linkedNodes,!!linked.length)+
+  landTreeGroup("作业指导书",guideDocs.map(landDocItem).join(""))+
+  landTreeGroup("其他资料",otherDocs.map(landDocItem).join(""));
+}
+function landProjectList(projects,currentId){
+ const list=(projects||[]).map(p=>{
+  const id=Number(p.id||0);
+  return "<div class='land-project-item"+(id===Number(currentId)?" active":"")+
+   "' onclick='selectLandingProject("+id+")'>"+
+   "<div class='land-project-name'>"+esc(p.project_name||"未命名项目")+"</div>"+
+   "<div class='land-project-meta'>"+esc(p.project_code||"")+"　"+esc(p.current_review||"A0")+"</div>"+
+   "<div class='land-project-status'>"+esc(p.project_status||"待评审")+"</div></div>";
+ }).join("");
+ return "<div class='land-col land-col-projects'><div class='land-panel'>"+
+   "<div class='panel-head'>落地项目</div><div class='panel-body'>"+
+   (list||"<div class='empty'>暂无项目</div>")+"</div></div></div>";
+}
+function renderLanding(d){
+ const body=document.getElementById("landingBody");
+ if(!body)return;
+ const p=d.project||{};
+ if(!p.id){
+  body.innerHTML=landProjectList(d.projects||[],0)+
+   "<div class='empty' style='grid-column:2/-1'>技术部尚未建立项目<br>请在 PC 端「技术 → 项目落地」新增项目并发布状态</div>";
+  return;
+ }
+ const r=d.current_review||{},parts=d.parts||[],snap=d.snapshot||[],
+       docs=d.docs||[],changes=d.changes||[],reviews=d.reviews||[],
+       molds=d.molds||[],partChanges=d.part_changes||[];
+ const cards=[["当前项目状态",p.project_status],["当前评审版本",p.current_review||"A0"],
+  ["评审结论",p.review_result],["生产状态",p.produce_status],["采购状态",p.purchase_status],
+  ["质量状态",p.quality_status]];
+ const cardsHtml=cards.map(c=>"<div class='land-card'><div class='lab'>"+esc(c[0])+
+  "</div><div class='val "+landStateClass(c[1])+"'>"+esc(c[1]||"未设置")+"</div></div>").join("");
+ const open=changes.filter(x=>x.status!=="已解决"&&x.status!=="已关闭").length;
+ const head="<div class='land-head'>"+
+   "<div class='land-title'>"+esc(p.project_name||"未命名项目")+
+   " <span class='land-muted'>"+esc(p.project_code||"")+"</span></div>"+
+   "<div class='land-sub'>客户："+esc(p.customer||"—")+"　产品型号："+esc(p.product_model||"—")+
+   (p.product_text?"　关联产品："+esc(p.product_text):"")+
+   "　当前生效评审："+esc(r.review_version||"未发布")+
+   "　未关闭更改记录："+open+" 条<br>本页由技术部在 PC 端发布，生产 / 质量 / 采购只读查看。</div>"+
+   "<div class='land-cards'>"+cardsHtml+"</div></div>";
+ let left="<div class='land-col land-col-left'>";
+ left+=landPanel("临时方案与采购说明",
+   "<div class='land-rich'><b>临时方案：</b>"+landText(p.temp_plan)+
+   "<br><b>采购说明：</b>"+landText(p.purchase_note)+"</div>");
+ const partRows=snap.length?snap:parts;
+ const partInner=partRows.length
+   ? landTable(["零件号","零件名称","当前生效图纸版本","本次评审是否变更","状态 / 说明"],partRows,
+       snap.length?["part_no","part_name","drawing_version","changed","remark"]
+                  :["part_no","part_name","current_version","version_status","remark"])
+   : "<div class='empty'>尚未录入采购图纸零件号</div>";
+ left+=landPanel("当前生效采购图纸（按零件号，不随评审轮次整体改版）",
+   "<div class='land-muted' style='padding:2px 0 8px'>"+
+   (snap.length?"依据 "+esc(r.review_version||"当前评审")+" 评审快照；未变更零件沿用原版本。"
+               :"尚未生成评审快照，显示零件当前登记版本。")+"</div>"+partInner);
+ // 示意图挂在零件号下，不回资料中心建通用文档
+ const partImages=parts.filter(x=>x.attachment&&String(x.attachment).trim());
+ if(partImages.length){
+  left+=landPanel("零件示意图（按零件号归档）",partImages.map(x=>
+    "<div class='land-rich'><b>"+esc(x.part_no||"")+" "+esc(x.part_name||"")+"</b><br>"+
+    landText(x.attachment)+"</div>").join(""));
+ }
+ const reviewRows=reviews.map(x=>Object.assign({},x,
+   {is_current:Number(x.is_current)===1?"当前生效":"历史"}));
+ left+=landPanel("评审会议记录（办公室评审，会后归档）",
+   landTable(["评审版本","日期","数量","是否当前","结论","生产放行","采购放行","参会人员"],reviewRows,
+     ["review_version","review_date","quantity","is_current","conclusion","produce_allowed",
+      "purchase_allowed","attendees"]));
+ if(r.id){
+  const deptFoot=(sign,date)=>("<span class='land-muted'>　签名："+esc(sign||"—")+
+    "　日期："+esc(date||"—")+"</span>");
+  left+=landPanel("当前评审："+esc(r.review_version||"")+" · 结论与会后附件",
+    "<div class='land-rich'><b>会议结论：</b>"+esc(r.conclusion||"—")+
+    "<br><b>技术部意见及结论：</b>"+landText(r.tech_opinion)+deptFoot(r.tech_signer,r.tech_sign_date)+
+    "<br><b>生产部意见及结论：</b>"+landText(r.produce_opinion)+deptFoot(r.produce_signer,r.produce_sign_date)+
+    "<br><b>质量部意见及结论：</b>"+landText(r.quality_opinion)+deptFoot(r.quality_signer,r.quality_sign_date)+
+    "<br><b>采购部意见及结论：</b>"+landText(r.purchase_opinion)+deptFoot(r.purchase_signer,r.purchase_sign_date)+
+    "<br><b>问题清单：</b>"+landText(r.problems)+
+    "<br><b>解决方案：</b>"+landText(r.solutions)+
+    "<br><b>临时方案：</b>"+landText(r.temp_plan)+"</div>"+
+    (r.attachment_file
+      ? "<div class='land-rich'>📎 <a href='/api/landing/review_file?id="+Number(r.id)+
+        "' target='_blank'>下载评审单附件"+(r.attachment_name?"（"+esc(r.attachment_name)+"）":"")+"</a></div>"
+      : "")+
+    "<div class='land-rich'><b>会后照片 / 白板</b><br>"+
+    landText(r.attachment)+"</div>");
+ }
+ // 电子评审单：按评审版本 + 物料（零件号/图纸版本）列出问题与改进要求
+ if(findings.length){
+  left+=landPanel("电子评审单 · 本版物料问题及改进要求",
+    landTable(["评审版本","零件号","零件名称","图纸版本","问题","改进要求","状态"],
+      findings,["review_version","part_no","part_name","drawing_version",
+                "problem","improvement","status"]));
+ }
+ left+=landPanel("更改记录（问题 / 临时方案 / 最终解决方案）",
+   landTable(["变更编号","来源","评审版本","零件号","问题标题","状态","责任人","计划完成"],changes,
+     ["change_no","source","review_version","part_no","title","status","owner","plan_date"]));
+ // 采购图纸有专门页签展示零件/版本变更/开模，资料清单不再重复这一类。
+ const staticDocs=docs.filter(x=>x.is_current==="是"&&x.doc_type!=="采购图纸");
+ left+=landPanel("当前生效资料清单（BOM / 作业指导书 / 其他）",
+   landTable(["资料类型","名称","版本","关联评审","上传日期","录入人","备注"],staticDocs,
+     ["doc_type","doc_name","doc_version","review_version","upload_date","uploader","remark"]));
+ const summary=partChanges.map(x=>({kind:"零件变更",part_no:x.part_no,part_name:x.part_name,
+   code:x.change_no,version:(x.old_version||"")+" → "+(x.new_version||""),
+   status:x.status,date:x.change_date,reason:x.reason}))
+   .concat(molds.map(x=>({kind:"开模记录",part_no:x.part_no,part_name:x.part_name,
+   code:x.mold_code,version:x.drawing_version,status:x.status,date:x.plan_date,reason:x.reason})));
+ left+=landPanel("零件变更 / 开模记录汇总（来自采购图纸，不重复录入）",
+   landTable(["类型","零件号","零件名称","编号","图纸版本","状态","日期","说明"],summary,
+     ["kind","part_no","part_name","code","version","status","date","reason"]));
+ left+="</div>";
+ const right="<div class='land-col land-col-right'>"+
+   landPanel("项目资料（全部资料 / 附件，按原目录树归档）",
+     "<div class='land-tree'>"+landProjectTree(d)+"</div>")+"</div>";
+ body.innerHTML=head+landProjectList(d.projects||[],p.id)+left+right;
+}
+
 (async function init(){
+ applyPagePrefs();   // 先应用页面显示设置（本浏览器保存）
  try{const o=await(await fetch("/api/sync/categories")).json();
   cats=(o.categories&&o.categories.length)?o.categories:FALLBACK;}catch(e){cats=FALLBACK;}
  buildTabs();
  await loadList();
- // 支持直达库存页与指定产品：/?page=stock&id=产品ID
+ // 默认页若被隐藏，跳到第一个仍显示的页面
+ {const on=loadPagePrefs();if(!on[curPage]){const first=PAGE_DEFS.find(d=>on[d.key]);if(first)go(first.key);}}
+ // 支持直达库存页与指定产品：/?page=stock&id=产品ID；项目资料里的图纸板块链接用 /?page=query&id=产品ID
  const qs=location.search;
- if(qs.indexOf("stock")>=0){
+ const params=new URLSearchParams(qs);
+ const directId=Number(params.get("id")||0);
+ if(params.get("page")==="query"&&directId>0){
+  go("query");
+  const tr=document.querySelector(`#tbl tr[data-id="${directId}"]`);
+  loadDetail(directId,tr||document.createElement("tr"));
+ }else if(qs.indexOf("stock")>=0){
   go("stock");
   const m=qs.match(/id=(\d+)/);
   if(m){
@@ -2817,6 +4269,8 @@ function renderStock(p,d){
     if(tr)loadStockDetail(id,tr);
    },900);
   }
+ }else if(qs.indexOf("landing")>=0){
+  go("landing"); // 可选直达：/?page=landing
  }else if(qs.indexOf("about")>=0){
   go("about"); // 可选直达：/?page=about
  }

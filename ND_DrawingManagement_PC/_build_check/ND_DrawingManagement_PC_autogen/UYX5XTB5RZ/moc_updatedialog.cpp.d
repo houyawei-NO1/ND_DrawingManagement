@@ -1,5 +1,6 @@
 E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/_build_check/ND_DrawingManagement_PC_autogen/UYX5XTB5RZ/moc_updatedialog.cpp: E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/ui/updatedialog.h \
   E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/_build_check/ND_DrawingManagement_PC_autogen/moc_predefs.h \
+  D:/Qt/6.8.3/mingw_64/include/QtCore/QJsonArray \
   D:/Qt/6.8.3/mingw_64/include/QtCore/QJsonObject \
   D:/Qt/6.8.3/mingw_64/include/QtCore/QList \
   D:/Qt/6.8.3/mingw_64/include/QtCore/QObject \
@@ -68,6 +69,7 @@ E:/HouYawei/01.QTProject/ND_DrawingManagement/ND_DrawingManagement_PC/_build_che
   D:/Qt/6.8.3/mingw_64/include/QtCore/qiodevicebase.h \
   D:/Qt/6.8.3/mingw_64/include/QtCore/qiterable.h \
   D:/Qt/6.8.3/mingw_64/include/QtCore/qiterator.h \
+  D:/Qt/6.8.3/mingw_64/include/QtCore/qjsonarray.h \
   D:/Qt/6.8.3/mingw_64/include/QtCore/qjsonobject.h \
   D:/Qt/6.8.3/mingw_64/include/QtCore/qjsonvalue.h \
   D:/Qt/6.8.3/mingw_64/include/QtCore/qlatin1stringview.h \

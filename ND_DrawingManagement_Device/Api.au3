@@ -45,7 +45,7 @@ Func _ShowServerError($sScene)
         "服务器地址：" & $gServer & @CRLF & _
         "请检查：①服务器主机是否已启动  ②网线/WiFi 是否正常  ③服务器 IP 是否正确。" & @CRLF & @CRLF & _
         "本次操作未生效，修复后请重试。"
-    MsgBox(16, "服务器连接失败", $sMsg)
+    _ShowDarkToast("服务器连接失败", $sMsg, 5000)
 EndFunc
 
 Func _ApiAuth()

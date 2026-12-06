@@ -158,6 +158,9 @@ QJsonObject RemoteApiClient::readAction(const QString &action,
 {
     QJsonObject payload = args;
     payload[QStringLiteral("action")] = action;
+    // 标记来源：PC 客户端请求。服务端据此把「客户端连接」和「网页端连接」分开统计，
+    // 否则浏览器打开网页端也会被记成客户端连接。
+    payload[QStringLiteral("_pc")] = 1;
     const QJsonObject res = post(QStringLiteral("/api/data"), payload, err, 8000);
     if (res.isEmpty()) return QJsonObject();
     if (!res.value(QStringLiteral("ok")).toBool()) {
@@ -201,6 +204,7 @@ bool RemoteApiClient::ping(QString *err)
     // 启动时只做一次快速探测：服务器没开机时最多等 3 秒，避免启动卡顿
     QJsonObject payload;
     payload[QStringLiteral("action")] = QStringLiteral("ping");
+    payload[QStringLiteral("_pc")] = 1;
     const QJsonObject res = post(QStringLiteral("/api/data"), payload, err, 3000);
     m_reachable = !res.isEmpty() && res.value(QStringLiteral("ok")).toBool()
                   && res.value(QStringLiteral("server")).toBool();
@@ -388,10 +392,12 @@ QList<FieldConfig> RemoteApiClient::fieldConfigs(const QString &category) const
     return list;
 }
 
-QList<OpLog> RemoteApiClient::opLogs(const QDateTime &since) const
+QList<OpLog> RemoteApiClient::opLogs(const QDateTime &since, const QString &keyword, int limit) const
 {
     QJsonObject args;
     args[QStringLiteral("since")] = since.toString(Qt::ISODate);
+    args[QStringLiteral("kw")] = keyword;
+    args[QStringLiteral("limit")] = limit;
     const QJsonObject res = readAction(QStringLiteral("list_op_logs"), args, nullptr);
     QList<OpLog> list;
     for (const QJsonValue &v : res.value(QStringLiteral("items")).toArray()) {
@@ -1002,10 +1008,77 @@ bool RemoteApiClient::cutSetPlanQuantity(int planId, int quantity, QString *err)
     return !writeAction(QStringLiteral("cut_write"), args, err).isEmpty();
 }
 
+bool RemoteApiClient::cutSetPlanGroup(int planId, const QString &group, QString *err)
+{
+    QJsonObject args;
+    args[QStringLiteral("op")] = QStringLiteral("set_plan_group");
+    args[QStringLiteral("planId")] = planId;
+    args[QStringLiteral("group")] = group;
+    return !writeAction(QStringLiteral("cut_write"), args, err).isEmpty();
+}
+
+bool RemoteApiClient::cutPromoteTaskGroup(const QString &from, const QString &to, QString *err)
+{
+    QJsonObject args;
+    args[QStringLiteral("op")] = QStringLiteral("promote_task_group");
+    args[QStringLiteral("from")] = from;
+    args[QStringLiteral("to")] = to;
+    return !writeAction(QStringLiteral("cut_write"), args, err).isEmpty();
+}
+
+QList<CutWorkloadRow> RemoteApiClient::cutWorkload(const QString &startDate,
+                                                   const QString &endDate,
+                                                   bool byOperator, QString *err) const
+{
+    const QJsonObject res = readAction(QStringLiteral("cut_query"),
+        QJsonObject{{QStringLiteral("what"), QStringLiteral("workload")},
+                    {QStringLiteral("startDate"), startDate},
+                    {QStringLiteral("endDate"), endDate},
+                    {QStringLiteral("byOperator"), byOperator}}, err);
+    QList<CutWorkloadRow> out;
+    for (const QJsonValue &v : res.value(QStringLiteral("items")).toArray())
+        out.append(CutWorkloadRow::fromJson(v.toObject()));
+    return out;
+}
+
+QList<CrimpDrawing> RemoteApiClient::cutCrimpDrawings(const QString &model, QString *err) const
+{
+    const QJsonObject res = readAction(QStringLiteral("cut_query"),
+        QJsonObject{{QStringLiteral("what"), QStringLiteral("crimp_drawings")},
+                    {QStringLiteral("model"), model}}, err);
+    QList<CrimpDrawing> out;
+    for (const QJsonValue &v : res.value(QStringLiteral("items")).toArray())
+        out.append(CrimpDrawing::fromJson(v.toObject()));
+    return out;
+}
+
+int RemoteApiClient::cutSaveCrimpDrawing(const QString &model, const QString &fileName,
+                                         const QByteArray &data, QString *err)
+{
+    QJsonObject args;
+    args[QStringLiteral("op")] = QStringLiteral("crimp_upload");
+    args[QStringLiteral("model")] = model;
+    args[QStringLiteral("name")] = fileName;
+    args[QStringLiteral("data")] = QString::fromLatin1(data.toBase64());
+    const QJsonObject res = writeAction(QStringLiteral("cut_write"), args, err);
+    if (res.isEmpty()) return -1;
+    return res.value(QStringLiteral("id")).toInt(-1);
+}
+
+bool RemoteApiClient::cutDeleteCrimpDrawing(int id, QString *err)
+{
+    QJsonObject args;
+    args[QStringLiteral("op")] = QStringLiteral("crimp_delete");
+    args[QStringLiteral("id")] = id;
+    return !writeAction(QStringLiteral("cut_write"), args, err).isEmpty();
+}
+
 bool RemoteApiClient::cutPlanDispatchPreview(QList<CutTask> *tasks, int *fixedCount,
                                              int *balancedCount, QString *err,
                                              const QList<int> &allowedMachineIds,
-                                             const QStringList &enabledFields)
+                                             const QStringList &enabledFields,
+                                             bool groupByMaterial,
+                                             const QString &group)
 {
     QJsonArray mids;
     for (int id : allowedMachineIds) mids.append(id);
@@ -1014,7 +1087,9 @@ bool RemoteApiClient::cutPlanDispatchPreview(QList<CutTask> *tasks, int *fixedCo
     const QJsonObject res = readAction(QStringLiteral("cut_query"),
         QJsonObject{{QStringLiteral("what"), QStringLiteral("plan_preview_dispatch")},
                     {QStringLiteral("machineIds"), mids},
-                    {QStringLiteral("ruleFields"), fields}}, err);
+                    {QStringLiteral("ruleFields"), fields},
+                    {QStringLiteral("groupByMaterial"), groupByMaterial},
+                    {QStringLiteral("group"), group}}, err);
     if (res.isEmpty()) return false;
     if (fixedCount) *fixedCount = res.value(QStringLiteral("fixedCount")).toInt();
     if (balancedCount) *balancedCount = res.value(QStringLiteral("balancedCount")).toInt();
@@ -1032,6 +1107,18 @@ bool RemoteApiClient::cutCommitPlanDispatch(const QList<CutAssign> &assigns, QSt
     for (const CutAssign &a : assigns) arr.append(a.toJson());
     args[QStringLiteral("assigns")] = arr;
     return !writeAction(QStringLiteral("cut_write"), args, err).isEmpty();
+}
+
+int RemoteApiClient::cutRollbackPlanDispatch(const QList<int> &planIds, QString *err)
+{
+    QJsonObject args;
+    args[QStringLiteral("op")] = QStringLiteral("rollback_plan_dispatch");
+    QJsonArray arr;
+    for (int id : planIds) arr.append(id);
+    args[QStringLiteral("planIds")] = arr;
+    const QJsonObject res = writeAction(QStringLiteral("cut_write"), args, err);
+    if (res.isEmpty()) return 0;
+    return res.value(QStringLiteral("count")).toInt();
 }
 
 QList<CutItem> RemoteApiClient::cutItems(int batchId, QString *err) const
@@ -1076,6 +1163,19 @@ QList<CutMachine> RemoteApiClient::cutMachines(QString *err) const
     return out;
 }
 
+QList<CutPrintLog> RemoteApiClient::cutPrintLogs(const QString &keyword, int limit) const
+{
+    QJsonObject args;
+    args[QStringLiteral("what")] = QStringLiteral("print_logs");
+    args[QStringLiteral("kw")] = keyword;
+    args[QStringLiteral("limit")] = limit;
+    const QJsonObject res = readAction(QStringLiteral("cut_query"), args, nullptr);
+    QList<CutPrintLog> out;
+    for (const QJsonValue &v : res.value(QStringLiteral("items")).toArray())
+        out.append(CutPrintLog::fromJson(v.toObject()));
+    return out;
+}
+
 bool RemoteApiClient::cutSaveMachine(CutMachine *m, QString *err)
 {
     if (!m) return false;
@@ -1113,6 +1213,22 @@ bool RemoteApiClient::cutDeleteRule(int id, QString *err)
     QJsonObject args;
     args[QStringLiteral("op")] = QStringLiteral("delete_rule");
     args[QStringLiteral("id")] = id;
+    return !writeAction(QStringLiteral("cut_write"), args, err).isEmpty();
+}
+
+QString RemoteApiClient::cutCodeSeparators()
+{
+    const QJsonObject res = readAction(QStringLiteral("cut_query"),
+        QJsonObject{{QStringLiteral("what"), QStringLiteral("cut_code_separators")}}, nullptr);
+    return res.value(QStringLiteral("separators")).toString(
+        QStringLiteral("改为|换为|改|换"));
+}
+
+bool RemoteApiClient::setCutCodeSeparators(const QString &sep, QString *err)
+{
+    QJsonObject args;
+    args[QStringLiteral("op")] = QStringLiteral("set_code_separators");
+    args[QStringLiteral("separators")] = sep;
     return !writeAction(QStringLiteral("cut_write"), args, err).isEmpty();
 }
 

@@ -51,7 +51,7 @@ Global $gNeedInitialPending = True   ; 首次成功加载任务时，定位到�
 ; 版本号唯一基准：build_device.ps1 从这里读取，统一用 AutoIt 3.3.16.1 只编 32 位安装包。
 ; 格式 yyyyMMdd（不再带 -bXX），后缀固定 -x86：XP 与 Win10 共用，上位机文件名校验也要求这个后缀。
 ; 同一天多次构建会覆盖同名包，版本号不变；需要重装时直接在主界面点「检查更新」下载覆盖。
-Global $gAppVerBase = "20261123"
+Global $gAppVerBase = "20261130"
 Global $gAppArch = "x86"
 Global $gAppVer = $gAppVerBase & "-" & $gAppArch
 Global Const $CLR_BTN_GREEN = 0x2E8B57
@@ -70,13 +70,15 @@ Global $gMainW = 1000
 Global $gMainH = 650
 Global $gCurTab = 0                   ; 当前主界面 Tab：0 全部 / 1 未完成 / 2 已完成
 Global $gMaximizedCutTitle = ""       ; _MaximizeCutApp 命中的实际窗口标题（日志区分 802S / 802 G0653）
+Global $gBlockStartUntil = 0          ; 改派拦截后短时间内抑制回车/点击自动开始，避免误开工下一条
 
 Global $hFloat, $hMain, $hSet
 Global $hAutoOverlay = 0, $lblAutoHint1, $lblAutoHint2  ; 自动化运行提示窗（半透明黑、鼠标穿透）
+Global $hReassignOverlay = 0, $lblReassignHint1, $lblReassignHint2 ; 通用半透明黑提示窗（改派/失败/保存等）
 Global $lblFloatTitle, $lblTaskNo, $lblSeq, $lblBatchBig, $lblPlan, $lblBatchNo, $lblOperator
 Global $lblCircuit, $lblSection, $lblLength, $lblStripL, $lblStripR, $lblWorkL, $lblWorkR
 Global $lblQty, $lblStatus
-Global $btnPrev, $btnNext, $btnStart, $btnConfirm, $btnMain, $btnTray
+Global $btnPrev, $btnNext, $btnStart, $btnConfirm, $btnMain, $btnTray, $btnFloatRefresh
 Global $btnOpenApp, $btnW10LoginBtn, $btnRefill, $chkAutoOp
 ; 单个 ListView + 自绘标签按钮，避免原生 Tab 的白色客户区
 Global $lvTasks = 0
@@ -169,6 +171,8 @@ While 1
                 _RefreshTasks(False)   ; 从浮窗进主界面时自动刷新一次任务列表
             Case $id = $btnTray
                 GUISetState(@SW_HIDE, $hFloat)
+            Case $id = $btnFloatRefresh
+                _RefreshTaskButton()
             Case $id = $chkAutoOp
                 If $gAutoOperate = 0 Then
                     ; 开启前先由人工把第三方软件校准到已知状态，程序才能可靠地避免重复反选
@@ -202,7 +206,7 @@ While 1
             Case $id = $btnRefill
                 If UBound($gTasks) <= 1 Then
                     _LogLine("!! 没有当前任务，无法重新填数")
-                    MsgBox(48, "重新填数", "当前没有任务，无法填数。")
+                    _ShowDarkToast("当前没有任务，无法填数。", "请先刷新任务列表。")
                 Else
                     _W10RefillCurrent()  ; 重新填当前任务数据
                 EndIf
@@ -416,12 +420,14 @@ Func _BuildUi()
     $btnNext = GUICtrlCreateButton("下一条", 104, 440, 80, 46)
     $btnStart = GUICtrlCreateButton("开始/打印", 192, 440, 110, 46)
     $btnConfirm = GUICtrlCreateButton("已完成", 310, 440, 104, 46)
-    $btnTray = GUICtrlCreateButton("最小化", 16, 492, 398, 40)
+    $btnTray = GUICtrlCreateButton("最小化", 16, 492, 192, 40)
+    $btnFloatRefresh = GUICtrlCreateButton("刷新任务", 222, 492, 192, 40)
     _StyleBtn($btnPrev, $CLR_BTN_NEUTRAL)
     _StyleBtn($btnNext, $CLR_BTN_NEUTRAL)
     _StyleBtn($btnStart, $CLR_BTN_GREEN)
     _StyleBtn($btnConfirm, $CLR_BTN_RED)
     _StyleBtn($btnTray, $CLR_BTN_NEUTRAL)
+    _StyleBtn($btnFloatRefresh, $CLR_BTN_GREEN)
 
     ; ---- 最小化下方：自动操作状态按钮 + 3 个自动化快捷按钮 ----
     ; 与普通按钮同款自绘风格，「开/关」文字 + 绿/灰底色让状态一眼可辨
@@ -463,6 +469,20 @@ Func _BuildUi()
     GUICtrlSetColor($lblAutoHint2, 0xC8D2E4)
     GUICtrlSetBkColor($lblAutoHint2, $GUI_BKCOLOR_TRANSPARENT)
     GUISetState(@SW_HIDE, $hAutoOverlay)
+
+    ; 通用半透明提示窗：与自动化提示同款（居中、半透明黑、置顶、鼠标穿透）
+    $hReassignOverlay = GUICreate("提示", 620, 200, -1, -1, $WS_POPUP, _
+        BitOR($WS_EX_TOPMOST, $WS_EX_TOOLWINDOW, $WS_EX_LAYERED, $WS_EX_TRANSPARENT))
+    GUISetBkColor(0x000000, $hReassignOverlay)
+    $lblReassignHint1 = GUICtrlCreateLabel("", 24, 40, 572, 52, $SS_CENTER)
+    GUICtrlSetFont($lblReassignHint1, 16, 700, 0, "Microsoft YaHei")
+    GUICtrlSetColor($lblReassignHint1, 0xFFFFFF)
+    GUICtrlSetBkColor($lblReassignHint1, $GUI_BKCOLOR_TRANSPARENT)
+    $lblReassignHint2 = GUICtrlCreateLabel("", 24, 104, 572, 68, $SS_CENTER)
+    GUICtrlSetFont($lblReassignHint2, 12, 600, 0, "Microsoft YaHei")
+    GUICtrlSetColor($lblReassignHint2, 0xC8D2E4)
+    GUICtrlSetBkColor($lblReassignHint2, $GUI_BKCOLOR_TRANSPARENT)
+    GUISetState(@SW_HIDE, $hReassignOverlay)
 
     $hMain = GUICreate("设备任务 - " & $gMachineName, $gMainW, $gMainH, 20, 20)
     GUISetBkColor(0x2B3046, $hMain)
@@ -799,9 +819,7 @@ Func _SavePosSettings()
     Next
     _ConfigSaveW10Pos()
     GUISetState(@SW_HIDE, $hPosSet)
-    MsgBox(64, "已保存", "填数坐标已保存。" & @CRLF & @CRLF & _
-        "已配置坐标时，填数会自动按坐标依次操作；" & @CRLF & _
-        "长度框坐标留空则回退到旧的 INSTANCE 方式。")
+    _ShowDarkToast("填数坐标已保存。", "已配置坐标时按坐标依次操作；长度框留空则回退到 INSTANCE 方式。", 5000)
 EndFunc
 
 ; 坐标抓取：隐藏本窗口 → 倒计时 → 用户鼠标点目标 → 记录屏幕坐标
@@ -999,7 +1017,7 @@ Func _DoCheckUpdate()
         If StringLen($sLog) > 600 Then $sLog = StringLeft($sLog, 600) & "..."
     EndIf
     If Not $bAvail Or $sVer = "" Then
-        MsgBox(64, "检查更新", "服务器没有可用的下线机安装包。")
+        _ShowDarkToast("服务器没有可用的下线机安装包。", "请联系服务器管理员上传安装包。")
         Return
     EndIf
 
@@ -1045,7 +1063,7 @@ Func _DoCheckUpdate()
 
     If Not $bOk Or Not FileExists($sNewExe) Then
         FileDelete($sNewExe)
-        MsgBox(16, "下载失败", "无法下载安装包（服务器未返回 200 或网络异常）。")
+        _ShowDarkToast("下载失败", "服务器未返回 200 或网络异常，请稍后重试。")
         Return
     EndIf
 
@@ -1057,7 +1075,7 @@ Func _DoCheckUpdate()
     If $hNew <> -1 Then FileClose($hNew)
     If $iNewSize < 100000 Or BinaryToString($bHead, 2) <> "MZ" Then
         FileDelete($sNewExe)
-        MsgBox(16, "下载失败", "下载内容不是有效的 exe 文件（大小：" & $iNewSize & " 字节）。")
+        _ShowDarkToast("下载失败", "下载内容不是有效的 exe 文件（大小：" & $iNewSize & " 字节）。")
         Return
     EndIf
 
@@ -1065,10 +1083,8 @@ Func _DoCheckUpdate()
     Local $sLogFile = $gLogDir & "\update.log"
     _WriteDeviceUpdateScripts($sCmdPath, $sPsPath, $sMyPid, $sTarget, $sNewExe, $sLogFile)
 
-    Local $sDoneMsg = "下载完成，即将退出并覆盖安装：" & @CRLF & $sTarget & @CRLF & @CRLF & _
-        "Win10/Win7 会弹出 UAC，请点「是」。" & @CRLF & _
-        "更新日志：" & $sLogFile
-    MsgBox(64, "准备重启", $sDoneMsg)
+    _ShowDarkToast("下载完成，即将退出并覆盖安装", $sTarget & "；Win10/Win7 会弹出 UAC 请点「是」。", 6000)
+    Sleep(1500)   ; 给提示窗留出显示时间再退出
 
     Local $iRet
     If _HasPowerShell() Then
@@ -1133,15 +1149,15 @@ Func _TestPrint()
     $aFake[$T_OPERATOR]  = $gOperator
     Local $sErr = ""
     If _PrintTaskLabel($aFake, 1, 1, $sErr) Then
-        MsgBox(64, "测试打印", "测试标签已发送到打印机！" & @CRLF & @CRLF & "请确认打印机是否出纸。")
+        _ShowDarkToast("测试标签已发送到打印机！", "请确认打印机是否出纸。")
     Else
-        MsgBox(16, "测试打印失败", $sErr & @CRLF & @CRLF & "请查看 D:\ND_DrawingManagement_Device\logs 目录下的日志文件。")
+        _ShowDarkToast("测试打印失败", $sErr & "；详见 D:\ND_DrawingManagement_Device\logs。", 6000)
     EndIf
 EndFunc
 
 Func _OpenSettings()
     If _AskPassword() <> $gPassword Then
-        MsgBox(16, "密码错误", "设置密码不正确。")
+        _ShowDarkToast("设置密码不正确。", "请联系管理员。")
         Return
     EndIf
     GUICtrlSetData($inpServer, $gServer)
@@ -1215,7 +1231,7 @@ Func _SaveSettings()
     If $inpMainOperator <> 0 Then GUICtrlSetData($inpMainOperator, $gOperator)
     TraySetToolTip("下线机设备端 - " & $gMachineName)
     GUISetState(@SW_HIDE, $hSet)
-    MsgBox(64, "已保存", "设备设置已保存。")
+    _ShowDarkToast("设备设置已保存。", "")
 EndFunc
 
 Func _RefreshTasks($bShowMsg)
@@ -1223,7 +1239,7 @@ Func _RefreshTasks($bShowMsg)
     If Not _ApiTasks($a) Then
         If $bShowMsg Then
             If $gLastError <> "" And $gLastError <> "无法连接服务器" Then
-                MsgBox(16, "读取任务失败", $gLastError & @CRLF & @CRLF & "请检查服务器设置后重试。")
+                _ShowDarkToast("读取任务失败", $gLastError & "；请检查服务器设置后重试。", 5000)
             Else
                 _ShowServerError("读取任务")
             EndIf
@@ -1406,10 +1422,8 @@ EndFunc
 ; 提示用户手动打开下线软件（自动启动失败/未配置路径时）
 Func _PromptOpenCutApp($sTitle, $sReason)
     _LogLine("下线软件自启动失败：" & $sReason)
-    MsgBox(48, "请手动打开下线软件", $sReason & @CRLF & @CRLF & _
-        "请手动双击桌面图标打开下线软件（窗口标题含「" & $sTitle & "」）。" & @CRLF & @CRLF & _
-        "要自动打开，请在主界面点「设置」→「设备设置」→「下线机自动化」，" & @CRLF & _
-        "填写「下线软件路径」（exe 或桌面快捷方式 .lnk 的完整路径）后保存。")
+    _ShowDarkToast("请手动打开下线软件（" & $sTitle & "）", _
+        $sReason & "；要自动打开请在「设备设置 → 下线机自动化」填写下线软件路径。", 6000)
 EndFunc
 
 ; 启动/最大化下线机控制软件：
@@ -1536,6 +1550,38 @@ Func _NextTask()
     _UpdateFloat()
 EndFunc
 
+; 定位到第一条可开工任务（status=1 待生产 或 2 进行中），同步列表视图。返回是否找到。
+Func _LocateFirstPending()
+    $gCurrent = 0
+    Local $bFound = False
+    If UBound($gTasks) > 1 Then
+        Local $n = UBound($gTasks)
+        For $i = 0 To $n - 1
+            Local $st = Int($gTasks[$i][$T_STATUS])
+            If $st = 1 Or $st = 2 Then
+                $gCurrent = $i
+                $bFound = True
+                ExitLoop
+            EndIf
+        Next
+    EndIf
+    _FillLists()
+    _UpdateFloat()
+    Return $bFound
+EndFunc
+
+; 浮窗「刷新任务」：重新拉取服务器任务列表，并定位到第一条非已完成（status<>3 且 <>4）任务。
+; 用于改派后旧机台缓存未刷新、仍显示旧任务的情况。
+Func _RefreshTaskButton()
+    _LogLine(">>> 手动刷新任务列表")
+    If Not _RefreshTasks(False) Then
+        _ShowServerError("刷新任务")
+        Return
+    EndIf
+    Local $bFound = _LocateFirstPending()
+    _LogLine("<<< 刷新完成，已定位到第一条非已完成任务（找到=" & $bFound & "）")
+EndFunc
+
 ; 完成后自动切到下一条可开工的任务：只认「待生产(1) / 进行中(2)」，
 ; 跳过已完成(3)、已作废(4) 以及待分配(0，未派工/未指定机台，设备端无法开工)
 Func _MoveNextPending()
@@ -1553,7 +1599,7 @@ Func _MoveNextPending()
 EndFunc
 
 Func _ShowSubmitError($sMsg)
-    MsgBox(16, "提交失败", "无法连接服务器，本次操作未保存。" & @CRLF & @CRLF & $sMsg & @CRLF & @CRLF & "请检查局域网后重试。")
+    _ShowDarkToast("提交失败：本次操作未保存。", $sMsg & "；请检查局域网后重试。", 5000)
 EndFunc
 
 Func _DoStart()
@@ -1561,13 +1607,49 @@ Func _DoStart()
         _LogLine("!! 自动化正在运行，忽略重复开始请求")
         Return
     EndIf
+    If $gBlockStartUntil > 0 And TimerDiff($gBlockStartUntil) < 3000 Then
+        _LogLine("!! 改派拦截后短暂抑制自动开始，请勿连续按回车")
+        Return
+    EndIf
+    $gBlockStartUntil = 0
     _SaveMainOperator()   ; 主界面改的操作员立即生效
     If UBound($gTasks) <= 1 Then Return
     Local $a = _CurrentTask()
+    ; 开始/打印前先刷新：任务已改派到其他机台时服务器不再返回它，直接拦截并弹提示。
+    ; （不能只靠 _ApiStart 的错误文本判断——中文编码不一致时 StringInStr 会匹配失败）
+    Local $iTaskId = $a[$T_ID]
+    If Not _RefreshTasks(False) Then
+        _LogLine("!! 开始前刷新任务失败，已取消，请重试")
+        _ShowDarkToast("刷新任务失败", "无法连接服务器，本次未开始任务。", 5000)
+        Return
+    EndIf
+    Local $bOwned = False
+    For $i = 0 To UBound($gTasks) - 1
+        If $gTasks[$i][$T_ID] = $iTaskId Then
+            $bOwned = True
+            $gCurrent = $i   ; 刷新后按 ID 重新定位，避免取到别的任务
+            ExitLoop
+        EndIf
+    Next
+    If Not $bOwned Then
+        _LogLine("!! 任务 " & $a[$T_TASKNO] & " 已不在本机台任务列表（可能已改派），已取消开始")
+        ; 自动定位到第一条未完成任务；3 秒内抑制回车/点击，避免误把下一条任务开工
+        Local $bFound = _LocateFirstPending()
+        $gBlockStartUntil = TimerInit()
+        _LogLine("改派拦截后自动定位：" & ($bFound ? "已跳到下一条未完成任务" : "本机台无未完成任务"))
+        _ShowReassignOverlay()
+        Return
+    EndIf
+    $a = _CurrentTask()
     Local $sResp = ""
     If Not _ApiStart($a[$T_ID], $gMachineNo, $sResp, $gOperator) Then
         _LogLine("!! 开始任务失败：任务 " & $a[$T_TASKNO] & " - " & $sResp)
-        _ShowSubmitError($sResp)
+        ; 任务已改派/不属于本机台：用半透明黑提示窗（同自动化提示），不阻塞操作
+        If StringInStr($sResp, "不属于当前机台") > 0 Or StringInStr($sResp, "已改派") > 0 Then
+            _ShowReassignOverlay()
+        Else
+            _ShowSubmitError($sResp)
+        EndIf
         Return
     EndIf
     _LogLine("开始任务：" & $a[$T_TASKNO] & "  线束 " & $a[$T_BATCH] & "  数量 " & $a[$T_QTY])
@@ -1577,7 +1659,7 @@ Func _DoStart()
         _LogLine("打印成功：" & $a[$T_TASKNO] & "  总需求 " & $a[$T_QTY] & " 根")
     Else
         _LogLine("!! 打印失败：" & $a[$T_TASKNO] & " - " & $sErr)
-        MsgBox(48, "打印失败", $sErr)
+        _ShowDarkToast("打印失败：" & $a[$T_TASKNO], $sErr, 5000)
     EndIf
     ; 自动操作勾选：打印的同时把本条任务数据填进第三方软件；
     ; 未勾选只打印，等用户手动在下线软件填写后再点「已完成」
@@ -1631,12 +1713,36 @@ EndFunc
 Func _DoPrint()
     If UBound($gTasks) <= 1 Then Return
     Local $a = _CurrentTask()
+    ; 打印前刷新：若任务已被改派/删除，服务器返回的任务列表里不再有它
+    Local $iTaskId = $a[$T_ID]
+    If Not _RefreshTasks(False) Then
+        _LogLine("!! 打印前刷新任务失败，已取消打印，请重试")
+        _ShowServerError("打印前刷新任务")
+        Return
+    EndIf
+    Local $bOwned = False
+    For $i = 0 To UBound($gTasks) - 1
+        If $gTasks[$i][$T_ID] = $iTaskId Then
+            $bOwned = True
+            $gCurrent = $i
+            ExitLoop
+        EndIf
+    Next
+    If Not $bOwned Then
+        _LogLine("!! 任务 " & $a[$T_TASKNO] & " 已不在本机台任务列表（可能已改派），已取消打印")
+        Local $bFound = _LocateFirstPending()
+        $gBlockStartUntil = TimerInit()
+        _LogLine("改派拦截后自动定位：" & ($bFound ? "已跳到下一条未完成任务" : "本机台无未完成任务"))
+        _ShowReassignOverlay()
+        Return
+    EndIf
+    $a = _CurrentTask()
     Local $sErr = ""
     If _PrintTaskLabel($a, 1, $a[$T_QTY], $sErr) Then
         _LogLine("打印成功（主界面）：" & $a[$T_TASKNO] & "  总需求 " & $a[$T_QTY] & " 根")
     Else
         _LogLine("!! 打印失败（主界面）：" & $a[$T_TASKNO] & " - " & $sErr)
-        MsgBox(48, "打印失败", $sErr)
+        _ShowDarkToast("打印失败：" & $a[$T_TASKNO], $sErr, 5000)
     EndIf
 EndFunc
 
@@ -1752,4 +1858,36 @@ EndFunc
 Func _AutoOverlayHide()
     If Not IsHWnd($hAutoOverlay) Then Return
     GUISetState(@SW_HIDE, $hAutoOverlay)
+EndFunc
+
+; 通用半透明提示窗：屏幕居中、半透明黑、置顶但鼠标穿透，$iMs 毫秒后自动隐藏。
+; $sTitle 第一行（白色加粗），$sDetail 第二行（灰色小字），长文本按 @CRLF 折行显示。
+Func _ShowDarkToast($sTitle, $sDetail = "", $iMs = 4000)
+    If Not IsHWnd($hReassignOverlay) Then Return
+    ; 长文本折叠：最多保留 3 行，超出末尾加省略号
+    Local $sD = StringReplace($sDetail, @CRLF, "  ")
+    If StringLen($sD) > 90 Then $sD = StringLeft($sD, 88) & "..."
+    GUICtrlSetData($lblReassignHint1, $sTitle)
+    GUICtrlSetData($lblReassignHint2, $sD)
+    Local $iW = 620, $iH = 200
+    Local $iX = Int((@DesktopWidth - $iW) / 2)
+    Local $iY = Int((@DesktopHeight - $iH) / 2)
+    If $iX < 0 Then $iX = 0
+    If $iY < 0 Then $iY = 0
+    WinMove($hReassignOverlay, "", $iX, $iY, $iW, $iH)
+    DllCall("user32.dll", "bool", "SetLayeredWindowAttributes", _
+        "hwnd", $hReassignOverlay, "dword", 0, "byte", 190, "dword", 0x2)
+    GUISetState(@SW_SHOWNOACTIVATE, $hReassignOverlay)
+    AdlibUnRegister("_HideReassignOverlay")
+    AdlibRegister("_HideReassignOverlay", $iMs)
+EndFunc
+
+; 兼容旧调用：任务已改派专用提示
+Func _ShowReassignOverlay()
+    _ShowDarkToast("当前任务已改派到其他机器。", "请点击右下角「刷新任务」按钮。", 5000)
+EndFunc
+
+Func _HideReassignOverlay()
+    AdlibUnRegister("_HideReassignOverlay")
+    If IsHWnd($hReassignOverlay) Then GUISetState(@SW_HIDE, $hReassignOverlay)
 EndFunc

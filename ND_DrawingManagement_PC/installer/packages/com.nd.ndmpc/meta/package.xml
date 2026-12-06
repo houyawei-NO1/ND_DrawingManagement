@@ -3,8 +3,8 @@
     <Name>com.nd.ndmpc</Name>
     <DisplayName>南都工作平台（PC 端）</DisplayName>
     <Description>南都工作平台 PC 端，包含程序本体、Qt 运行库与离线 OCR 引擎（PaddleOCR）。</Description>
-    <Version>1.2026.11.26</Version>
-    <ReleaseDate>2026-11-26</ReleaseDate>
+    <Version>1.2026.12.5</Version>
+    <ReleaseDate>2026-12-05</ReleaseDate>
     <Default>true</Default>
     <ForcedInstallation>true</ForcedInstallation>
     <Script>installscript.qs</Script>

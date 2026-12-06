@@ -75,6 +75,7 @@ private slots:
     void onPreviewDoubleClicked();
     void onPreviewContextMenu(const QPoint &globalPos); // 右键图纸框：资源管理器打开路径
     void onSupplementClicked(); // 选中的记录带入录入页补充信息
+    void onPrintDrawingClicked(); // 打印当前预览图纸
     void refreshSyncStatus();   // 定时刷新局域网同步状态栏
     void checkDailyQtyNotify(); // 每分钟检查是否到每日数量录入提醒时间
     void checkUpdateNotify();   // 每分钟检查是否到每日更新通知时刻
@@ -83,7 +84,7 @@ private slots:
 private:
     void buildTitleBar();
     void buildSubMenuBar();     // 二级菜单栏：图纸/线束 各自的业务子页
-    void navigateToPage(int pageIndex, bool checkLogin = true); // 统一页跳转（含登录拦截与菜单选中态）
+    void navigateToPage(int pageIndex, bool checkLogin = true, bool resetEntryForm = true); // 统一页跳转（含登录拦截与菜单选中态）
     void syncMenuButtons(int pageIndex); // 按当前页同步一级/二级按钮选中态
     void buildSystemTray();     // 关闭后隐藏到后台：托盘图标用于恢复界面 / 真正退出
     void buildCategoryTabs();
@@ -151,6 +152,7 @@ private:
 
     // 预览
     QLabel *m_dtypeLabel = nullptr;      // 图纸类型：下发图 / 会签图 / 待补充
+    QPushButton *m_btnPrint = nullptr;      // 打印当前预览图纸
     QPushButton *m_btnSupplement = nullptr; // 补充信息（选中行后可用）
     int m_selectedProductId = -1;
     QStackedWidget *m_previewStack = nullptr;

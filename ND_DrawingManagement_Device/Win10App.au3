@@ -471,7 +471,7 @@ Func _W10DoLogin()
     If _W10XpSkip() Then Return
     If $gAutoAppPath = "" Then
         _W10Log("!! 未配置下线软件路径，无法登录；请在设备设置页填写")
-        MsgBox(48, "未配置下线软件", "请先在「设备设置 → 下线机自动化」填写下线软件路径。")
+        _ShowDarkToast("未配置下线软件路径", "请先在「设备设置 → 下线机自动化」填写路径。")
         Return
     EndIf
     _W10Log("=== 管理员登录流程开始 ===")
@@ -543,7 +543,7 @@ EndFunc
 Func _W10RefillCurrent()
     If $gAutoAppPath = "" Then
         _W10Log("!! 未配置下线软件路径，无法重新填数")
-        MsgBox(48, "未配置下线软件", "请先在「设备设置 → 下线机自动化」填写下线软件路径。")
+        _ShowDarkToast("未配置下线软件路径", "请先在「设备设置 → 下线机自动化」填写路径。")
         Return
     EndIf
     If $gAutoRunning Then

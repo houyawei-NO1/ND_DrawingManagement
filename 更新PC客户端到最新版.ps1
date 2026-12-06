@@ -1,4 +1,4 @@
-# 以管理员身份运行：把 b71 的 PC exe 和 version.txt 安装到 D 盘目录
+# 以管理员身份运行：把安装包数据目录里的 PC exe 和 version.txt 安装到 D 盘目录
 # 右键本文件 → 「使用 PowerShell 运行」，若弹出 UAC 请点「是」
 
 $ErrorActionPreference = 'Stop'
@@ -33,5 +33,5 @@ foreach ($name in @('ND_DrawingManagement_PC.exe', 'version.txt')) {
 
 Write-Host ''
 Write-Host '完成。现在启动 D:\Program Files\ND_DrawingManagement_PC\ND_DrawingManagement_PC.exe，'
-Write-Host '界面版本号应显示 2026-11-23，点「设置」无需登录即可进入改服务器 IP。'
+Write-Host '界面版本号应显示 2026-11-29，点「设置」无需登录即可进入改服务器 IP。'
 Read-Host '按回车键关闭'

@@ -53,6 +53,9 @@ private slots:
     void onViewOpLog();
     void onDeleteOpLog();
     void onClearOpLogs();
+    void onOpLogSearch();             // 本地过滤 + 计数（刷新后沿用关键字）
+    void onOpLogSearchDebounced();    // 防抖结束后按关键字查数据库全表
+    void onPrintLogSearchDebounced(); // 打印记录搜索防抖
     // 工作路径
     void onPickWorkRoot();
     void onConfirmWorkRoot();
@@ -86,11 +89,13 @@ private:
     void buildConnectionTab(); // 客户端：服务器地址与角色说明
     void buildRoleTab();       // 所有角色：切换本机角色（服务器主机 / 客户端）
     void buildOpLogTab();      // 服务器/客户端：近一周用户操作日志（客户端只读）
+    void buildPrintLogTab();   // 服务器/客户端：标签打印记录（客户端只读）
     void buildVersionTab();    // 服务器 / 客户端：安装包上传与版本查看
     bool saveRoleChoice(bool restart); // 写入 QSettings，restart=true 时发出 roleChanged()
     void refreshFieldTable();
     void refreshUserTable();
     void refreshOpLogTable();
+    void refreshPrintLogTable();
     void refreshWorkDbLabel();
     void refreshBackupList();
     void refreshAutoBackupStatus();          // 展示自动备份开关/时间/上次执行日期
@@ -136,6 +141,15 @@ private:
 
     // 用户日志
     QTableWidget *m_opLogTable = nullptr;
+    QLineEdit *m_edtOpLogSearch = nullptr;
+    QLabel *m_lblOpLogCount = nullptr;
+    QTimer *m_opLogSearchTimer = nullptr;
+
+    // 打印记录
+    QTableWidget *m_printLogTable = nullptr;
+    QLineEdit *m_edtPrintLogSearch = nullptr;
+    QLabel *m_lblPrintLogCount = nullptr;
+    QTimer *m_printLogSearchTimer = nullptr;
 
     // 版本管理
     QLabel *m_lblUpdateInfo = nullptr;
